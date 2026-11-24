@@ -83,7 +83,7 @@ AUDITED_NEWS_PIPELINE_BASELINE={'protocol.py': '9d162f0f6bcd8b7f45c7867e9c2420d8
 
 def code_hashes():
     return {name: digest_file(PROJECT / "news_fusion" / name) for name in
-            ("protocol.py", "experiment.py", "fusion.py", "dataset.py", "time_axis.py", "panel.py", "io.py", "validation.py", "outputs.py", "workflow.py", "original_evaluator.py", "configuration.py", "original.py", "console.py", "routing.py", "relations.py", "semantic_review.py", "master_data.py", "industry_review.py", "industry_scope_review.py", "upstream.py", "industry_dictionary.py")}
+            ("protocol.py", "experiment.py", "fusion.py", "dataset.py", "time_axis.py", "panel.py", "io.py", "validation.py", "outputs.py", "workflow.py", "original_evaluator.py", "configuration.py", "original.py", "console.py", "routing.py", "relations.py", "semantic_review.py", "master_data.py", "industry_review.py", "industry_scope_review.py", "upstream.py", "industry_dictionary.py", "news_subset.py")}
 
 
 def choose_device(requested):
@@ -167,26 +167,42 @@ def tensor(array, device):
     return torch.as_tensor(np.array(array, copy=True), dtype=torch.float32, device=device)
 
 
-def batch_forward(model, data, target, device, panel=None):
+def batch_forward(model, data, target, device, panel=None, details=False):
     x, price, truth, mask = [tensor(a, device) for a in data.window(int(target))]
+    extra = None
     if panel is None:
         prediction = model(x)
     else:
         news = {k: tensor(v, device) for k, v in panel.decision(int(target)-1).items()
                 if k not in ("decision_idx", "target_idx")}
-        prediction = model(x, price, **news)
+        if details:
+            prediction, info = model(x, price, **news, return_details=True)
+            n = prediction.shape[0]
+            extra = {"baseline_return": info["baseline_return"],
+                     "masks": {c: news[c+"_mask"].reshape(-1, 1).expand(n, 1) for c in ("company", "industry", "market")}}
+        else:
+            prediction = model(x, price, **news)
     if not torch.isfinite(prediction).all():
         raise ValueError("Nonfinite model output.")
+    if details:
+        return prediction, truth, price, mask, extra
     return prediction, truth, price, mask
 
 
 def evaluate(model, data, targets, device, alpha, panel=None, metric_protocol="stockmixer_original"):
     _, get_loss = model_api()
     losses, predictions, truth, masks = [], [], [], []
+    base_returns, news_masks = [], {c: [] for c in ("company", "industry", "market")}
     model.eval()
     with torch.inference_mode():
         for target in targets:
-            prediction, y, price, mask = batch_forward(model, data, target, device, panel)
+            if panel is None:
+                prediction, y, price, mask = batch_forward(model, data, target, device, panel)
+            else:
+                prediction, y, price, mask, extra = batch_forward(model, data, target, device, panel, details=True)
+                base_returns.append(extra["baseline_return"].cpu().numpy()[:, 0])
+                for channel, value in extra["masks"].items():
+                    news_masks[channel].append(value.cpu().numpy()[:, 0])
             loss, mse, rank, rr = get_loss(prediction, y, price, mask, len(data.axis.stock_uids), alpha)
             if not all(torch.isfinite(value).all() for value in (loss,mse,rank,rr)):
                 raise ValueError("Nonfinite validation/test loss or returns.")
@@ -196,6 +212,11 @@ def evaluate(model, data, targets, device, alpha, panel=None, metric_protocol="s
     result = original_metrics(p,y,m) if metric_protocol=="stockmixer_original" else metrics(p,y,m) if metric_protocol=="valid_only" else None
     if result is None:
         raise ValueError("Unknown metric protocol.")
+    if panel is not None:
+        from .news_subset import news_subset_metrics
+        enabled = getattr(model, "enabled_channels", ("company", "industry", "market"))
+        result["news_subset"] = news_subset_metrics(p, np.stack(base_returns, axis=1), y, m,
+            {c: np.stack(news_masks[c], axis=1) for c in ("company", "industry", "market") if c in enabled})
     averaged=[sum(row[i] for row in losses)/len(losses) for i in range(3)] if getattr(data,"protocol","strict")=="original_reproduction" else np.mean(losses,axis=0).tolist()
     result.update(zip(("loss", "mse_loss", "rank_loss"), averaged))
     return result, (p, y, m)
@@ -282,7 +303,8 @@ def make_model(data, config, device, fusion=False):
         if not settings["freeze_backbone"]:
             raise ValueError("First-stage fusion requires a frozen, separately trained strict E0 backbone.")
         model = StockMixerWithNews(model, **{k: settings[k] for k in
-            ("news_dim", "hidden_dim", "dropout", "freeze_backbone", "enabled_channels")})
+            ("news_dim", "hidden_dim", "dropout", "freeze_backbone", "enabled_channels")},
+            market_interaction=settings.get("market_interaction", "none"))
     return model.to(device)
 
 
@@ -477,6 +499,15 @@ def train(project, config, data_dir, output=None, epochs=None, smoke=False, base
                     for key,source in (("loss","loss"),("mse_loss","mse_loss"),("rank_loss","rank_loss"),
                         ("mse","mse"),("ic","IC"),("ric","RIC"),("prec_10","prec_10"),("sharpe5","sharpe5")):
                         row[prefix+"_"+key]=perf.get(source)
+                    any_report=(perf.get("news_subset") or {}).get("channels",{}).get("any",{})
+                    if any_report:
+                        cell=any_report.get("cell") or {}
+                        cross=any_report.get("cross_section_on_active_days") or {}
+                        row[prefix+"_news_cells"]=any_report["active_cells"]
+                        row[prefix+"_news_mse_diff"]=cell.get("mse_diff")
+                        row[prefix+"_news_rankic_final"]=cross.get("RankIC_final")
+                        row[prefix+"_news_rankic_base"]=cross.get("RankIC_base")
+                        row[prefix+"_news_top10_changed_days"]=cross.get("days_top10_changed")
             history.append(row)
             checkpoint = dict(common, epoch=epoch, validation=validation, epoch_test=epoch_test, model_state_dict=model.state_dict(),
                               optimizer_state_dict=optimizer.state_dict())

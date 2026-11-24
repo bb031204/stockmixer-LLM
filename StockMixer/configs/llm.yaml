@@ -54,6 +54,7 @@ fusion:
   hidden_dim: 8  # 稀疏文章先使用较小的新增分支；不改变StockMixer主干。
   dropout: 0.1
   freeze_backbone: true
+  market_interaction: backbone_state  # none=旧版广播（单调变换，不能改变截面排序）；backbone_state=市场新闻与各股冻结主干状态交互。
 training:
   epochs: 30  # 仅新增分支；原始E0仍为100轮、lr=0.001、alpha=0.1。
   learning_rate: 0.0001  # 预先固定的小步长；按验证loss选模，不按测试结果调整。
@@ -67,8 +68,8 @@ pipeline:
     NASDAQ: outputs/20261116_132645_NASDAQ_E0/checkpoints/best_model.pt
     NYSE: null
     SP500: null
-  sample_review: outputs/artifacts/news/acceptance/20261118_180203_NASDAQ_NYSE_SP500_partial/semantic_sample_review  # 22篇助手抽检；只限制已绑定的错误传播，不冒充人工全审。
-  retrace_artifact: D:/financial_data_project2/data_enriched/retraced/20261118_144829_US_GLOBAL_v5
+  sample_review: outputs/artifacts/news/acceptance/20261119_234000_US_GLOBAL_metadata_review_rebinding  # 22篇助手抽检；只限制已绑定的错误传播，不冒充人工全审。
+  retrace_artifact: D:/financial_data_project2/data_enriched/ready_exports/20261119_230446_US_GLOBAL_collector_ready_v1
   industry_membership_mode: reference_retrospective  # 探索性无日期数据集参考表；严格历史模式改为verified_historical。
   industry_excluded_sources: [1b02e559d81c568ffa4b6ff8, 62f0ea7d749999a245b9525b, 777b97f602ed63a72ee4f488]  # 保留用户确认的仅公司事件。
   # 旧库行业补处理：Qwen只选择字典代码，标准名称由程序回填。
@@ -183,9 +184,9 @@ historical_master:
     - Capital One Financial Corporation
 
 industry_dictionary:
-  directory: news_assets/industry_dictionary
+  directory: news_assets/industry_dictionary_20261121_expanded_v3
   reference_archive: D:/finance/model/StockMixer/Temporal_Relational_Stock_Ranking-master/data/relation.tar.gz
-  output: outputs/artifacts/news/industry_mapping/20261118_135542_NASDAQ_NYSE_SP500_reference_v3
+  output: outputs/artifacts/news/industry_mapping/20261121_NASDAQ_NYSE_SP500_reference_v7
 # 无日期的基准行业/板块仅导出参考，不能作为历史已核验成员关系进入正式训练。
 
 # 市场通道专项（M2/M4/M5/M6，见 docs/MARKET_CHANNEL.md）。默认不启用：未写此段时面板与旧版本完全一致。

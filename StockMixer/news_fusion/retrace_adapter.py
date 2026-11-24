@@ -40,6 +40,9 @@ def automated_industry_reviews(articles, minimum):
         for item in impacts:
             quote=item.get('industry_scope_quote') or ''
             score=confidence(item.get('confidence'))
+            if item.get('grounding_policy')=='semantic_evidence_v2':
+                from .semantic_evidence import semantic_claim
+                if not semantic_claim(a,item,'industry',minimum):good=False;break
             if (item.get('propagation_approved') is not True or score is None or score<minimum
                     or len(quote)<8 or (quote not in source and not bound_quote(a,'industry_impacts',quote))):
                 good=False;break

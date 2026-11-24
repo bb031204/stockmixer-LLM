@@ -246,6 +246,14 @@ def adapt_times(row, audit, descriptor):
 
 
 def adapt_one(snapshot, row, locations):
+    locations=set(locations)
+    # A GLOBAL article can be imported through its identical US view without
+    # turning GLOBAL into US_EQUITY. Require the frozen canonical mirror itself.
+    canonical_mirror=snapshot.root/'data/GLOBAL'/(row['source_id']+'.json')
+    if 'GLOBAL' not in locations and canonical_mirror.is_file():
+        mirror=snapshot.json('data/GLOBAL/'+row['source_id']+'.json')
+        if producer_hash(mirror)!=producer_hash(row):raise ValueError('Conflicting canonical GLOBAL mirror')
+        locations.add('GLOBAL')
     audit, descriptor, candidates = choose_audit(snapshot, row)
     errors = []
     if descriptor is None:
@@ -268,7 +276,30 @@ def adapt_one(snapshot, row, locations):
     if not isinstance(scopes, list) or not set(scopes) <= {"company", "industry", "market"}:
         errors.append("impact_scope_invalid")
         scopes = []
-    record = {"schema_version": ADAPTER_SCHEMA, "source_schema_version": "public-title-11" if len(row) == 11 else "legacy_public_json",
+    if 'market_information' in row:
+        details=row['market_information']
+        if not isinstance(details,dict) or details.get('schema_version')!='market-information-json-1':
+            errors.append('inline_metadata_schema_invalid')
+        else:
+            if details.get('payload_sha256')!=producer_hash({k:v for k,v in details.items() if k!='payload_sha256'}):
+                errors.append('inline_metadata_checksum_invalid')
+            if not descriptor:errors.append('inline_metadata_requires_bound_audit')
+            elif (details.get('canonical_market')!=market or details.get('impact_scope')!=scopes
+                  or details.get('provenance',{}).get('source_body_hash')!=audit.get('source_body_hash')):
+                errors.append('inline_metadata_audit_identity_conflict')
+            for field in ('industries','industry_impacts','events','entity_details','scope_evidence','market_scope','impact_scope_evidence','industry_dictionary'):
+                if details.get(field)!=audit.get(field,[] if field!='industry_dictionary' else None):
+                    errors.append('inline_metadata_audit_conflict:'+field)
+            if details.get('impact_scope')!=audit.get('impact_scope',[]):
+                errors.append('inline_metadata_audit_conflict:impact_scope')
+            if details.get('classification_contract')!=audit.get('classification_contract'):
+                errors.append('inline_metadata_audit_conflict:classification_contract')
+            provenance=details.get('provenance',{})
+            if (provenance.get('source_id'),provenance.get('url'),provenance.get('published_at'))!=(row['source_id'],row['url'],row['时间']):
+                errors.append('inline_metadata_source_identity_conflict')
+            if details.get('historical_security_membership_verified') is not False:
+                errors.append('inline_metadata_cannot_verify_historical_membership')
+    record = {"schema_version": ADAPTER_SCHEMA, "source_schema_version": "public-market-information-12-v1" if 'market_information' in row else "public-title-11" if len(row) == 11 else "legacy_public_json",
         "source_id": row["source_id"], "title": row.get("title"), "summary": row.get("主要内容"),
         "language": language, "language_basis": language_basis, "market": market, "impact_scope": scopes,
         "record_version": producer_hash(row), "source_record_hash": producer_hash(row),

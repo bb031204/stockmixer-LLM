@@ -73,6 +73,10 @@ def scope_claims(article, minimum=.85):
         if len(rows) != 1:
             return [], 'ambiguous_or_missing_scope_evidence'
         row = rows[0]
+        if row.get('grounding_policy')=='semantic_evidence_v2':
+            from .semantic_evidence import semantic_claim
+            if not semantic_claim(article,row,'market',minimum,field='scope_evidence'):
+                return [], 'unbound_semantic_market_scope'
         quote = text(row.get('evidence_quote', row.get('quote')))
         rationale = text(row.get('rationale', row.get('mechanism')))
         score = confidence(row.get('confidence'))

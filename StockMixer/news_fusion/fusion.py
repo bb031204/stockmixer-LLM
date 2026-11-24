@@ -3,9 +3,10 @@ import torch
 from torch import nn
 
 CHANNELS=("company","industry","market")
+MARKET_INTERACTIONS=("none","backbone_state")
 
 class NewsBranch(nn.Module):
-    def __init__(self,news_dim,hidden_dim,dropout):
+    def __init__(self,news_dim,hidden_dim,dropout,stock_state_dim=None):
         super().__init__()
         self.adapter=nn.Sequential(nn.LayerNorm(news_dim),nn.Linear(news_dim,hidden_dim),
             nn.GELU(),nn.Dropout(dropout))
@@ -14,30 +15,59 @@ class NewsBranch(nn.Module):
         nn.init.constant_(self.gate.bias,-2.0)
         nn.init.zeros_(self.head.weight)
         nn.init.zeros_(self.head.bias)
+        self.stock_state_dim=stock_state_dim
+        if stock_state_dim is not None:
+            # A shared news vector h is projected onto each stock's own frozen backbone state s_i:
+            # delta_i = gate_i * (head(h) + w^T (h * P s_i)). Without this term a broadcast channel is
+            # a monotone function of base_return and cannot change the cross-sectional ranking.
+            self.stock_norm=nn.LayerNorm(stock_state_dim)
+            self.stock_proj=nn.Linear(stock_state_dim,hidden_dim)
+            self.interaction=nn.Linear(hidden_dim,1,bias=False)
+            nn.init.zeros_(self.interaction.weight)
 
-    def forward(self,features,mask,base_return):
+    def forward(self,features,mask,base_return,stock_state=None):
         # Sanitize inactive slots before the Adapter: multiplying NaN by zero is insufficient.
         clean=torch.where(mask,features,torch.zeros_like(features))
         h=self.adapter(clean)
         gate=torch.sigmoid(self.gate(torch.cat([h,base_return],dim=-1)))
-        return torch.where(mask,gate*self.head(h),torch.zeros_like(base_return))
+        correction=self.head(h)
+        if self.stock_state_dim is not None:
+            if stock_state is None or stock_state.shape!=(base_return.shape[0],self.stock_state_dim):
+                raise ValueError("Stock-conditioned branch requires backbone states of shape [N,state_dim].")
+            correction=correction+self.interaction(h*self.stock_proj(self.stock_norm(stock_state)))
+        return torch.where(mask,gate*correction,torch.zeros_like(base_return))
 
 class StockMixerWithNews(nn.Module):
     def __init__(self,stock_mixer,news_dim=40,hidden_dim=32,dropout=0.0,
-                 freeze_backbone=True,enabled_channels=CHANNELS):
+                 freeze_backbone=True,enabled_channels=CHANNELS,market_interaction="none"):
         super().__init__()
         if not set(enabled_channels)<=set(CHANNELS):
             raise ValueError("Unknown news channel.")
         if news_dim<1 or hidden_dim<1 or not 0<=dropout<1:
             raise ValueError("Invalid adapter dimensions/dropout.")
+        if market_interaction not in MARKET_INTERACTIONS:
+            raise ValueError("market_interaction must be none or backbone_state.")
+        if market_interaction=="backbone_state" and not freeze_backbone:
+            raise ValueError("backbone_state conditioning requires a frozen backbone.")
         self.stock_mixer=stock_mixer
         self.news_dim=news_dim
         self.enabled_channels=frozenset(enabled_channels)
-        self.branches=nn.ModuleDict({k:NewsBranch(news_dim,hidden_dim,dropout) for k in CHANNELS})
+        self.market_interaction=market_interaction
+        state_dim=None
+        if market_interaction=="backbone_state":
+            # Per-stock temporal representation that the released StockMixer feeds into time_fc.
+            state_dim=int(stock_mixer.time_fc.in_features)
+            self._captured_state=None
+            stock_mixer.time_fc.register_forward_pre_hook(self._capture_state)
+        self.branches=nn.ModuleDict({k:NewsBranch(news_dim,hidden_dim,dropout,
+            state_dim if k=="market" else None) for k in CHANNELS})
         self.freeze_backbone=freeze_backbone
         if freeze_backbone:
             self.stock_mixer.requires_grad_(False)
             self.stock_mixer.eval()
+
+    def _capture_state(self,module,inputs):
+        self._captured_state=inputs[0].detach()
 
     def train(self,mode=True):
         super().train(mode)
@@ -83,7 +113,15 @@ class StockMixerWithNews(nn.Module):
             raise ValueError("base_price must have shape [N,1] on the stock input device.")
         if not torch.isfinite(base_price).all() or (base_price<=0).any():
             raise ValueError("base_price must be finite and strictly positive.")
-        base=self.stock_mixer(stock_x)
+        stock_state=None
+        if self.market_interaction=="backbone_state":
+            self._captured_state=None
+            base=self.stock_mixer(stock_x)
+            stock_state,self._captured_state=self._captured_state,None
+            if stock_state is None or not torch.isfinite(stock_state).all():
+                raise ValueError("Backbone state capture failed or is nonfinite.")
+        else:
+            base=self.stock_mixer(stock_x)
         if base.shape!=base_price.shape or not torch.isfinite(base).all():
             raise ValueError("Backbone must return finite prices of shape [N,1].")
         base_return=(base-base_price)/base_price
@@ -95,7 +133,8 @@ class StockMixerWithNews(nn.Module):
                 deltas[channel]=torch.zeros_like(base)
                 continue
             features,mask=self._prepare(*supplied[channel],base,channel)
-            deltas[channel]=self.branches[channel](features,mask,base_return)
+            deltas[channel]=self.branches[channel](features,mask,base_return,
+                stock_state if channel=="market" else None)
         total=sum(deltas.values())
         # Algebraically equivalent to P_t*(1+r_base+delta), without an unnecessary roundtrip.
         prediction=base+base_price*total

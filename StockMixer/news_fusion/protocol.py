@@ -52,7 +52,8 @@ def validate_config(config):
     if set(config)-{"workflow"}!={"schema_version","dataset",*sections}:
         raise ValueError("Missing or unknown top-level configuration key.")
     for section,fields in sections.items():
-        if not isinstance(config[section],dict) or set(config[section])-({"metric_protocol"} if section=="training" else set())!=fields:
+        optional={"training":{"metric_protocol"},"fusion":{"market_interaction"}}.get(section,set())
+        if not isinstance(config[section],dict) or set(config[section])-optional!=fields:
             raise ValueError("Missing or unknown configuration field in "+section)
     if config["dataset"] not in ("NASDAQ", "NYSE", "SP500"):
         raise ValueError("Unknown dataset.")
@@ -86,6 +87,8 @@ def validate_config(config):
     channels=fusion["enabled_channels"]
     if not isinstance(channels,list) or not all(isinstance(c,str) for c in channels) or len(set(channels))!=len(channels) or not set(channels)<={"company","industry","market"}:
         raise ValueError("enabled_channels must be a list of unique, supported channel names.")
+    if fusion.get("market_interaction","none") not in ("none","backbone_state"):
+        raise ValueError("fusion.market_interaction must be none or backbone_state.")
     if fusion["time_mode"] not in ("retrospective","simulated_pit","observed_pit"):
         raise ValueError("Unsupported news time_mode.")
     for section,names in (("data",("dataset_root","axis_dir","identity_mapping","processed_csv_root")),("news",("source_root","adapted_snapshot"))):

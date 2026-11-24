@@ -217,7 +217,8 @@ def resolve_relations(axis, articles, securities, memberships, aliases, policy=N
             selected=None
             if dictionary is not None and impact.get('industry_key'):
                 selected=dictionary.by_key.get(impact['industry_key'])
-                if selected is None or not dictionary.selection_valid(impact['industry_key'],name) or not dictionary.evidence_matches(impact['industry_key'],quote or '') or impact.get('dictionary_sha256')!=dictionary.sha256 or tuple(impact.get(k) for k in ('industry_standard','industry_version','industry_code'))!=tuple(selected[k] for k in ('industry_standard','industry_version','industry_code')):
+                from .semantic_evidence import industry_selection
+                if selected is None or not industry_selection(dictionary,article,impact,impact['industry_key'],quote or '',name,(policy or {}).get('industry_min_confidence',.75)) or impact.get('dictionary_sha256')!=dictionary.sha256 or tuple(impact.get(k) for k in ('industry_standard','industry_version','industry_code'))!=tuple(selected[k] for k in ('industry_standard','industry_version','industry_code')):
                     unresolved.append({'source_id':article['source_id'],'channel':'industry','reason':'industry_dictionary_version_or_code_mismatch'})
                     counts['industry_dictionary_version_or_code_mismatch']+=1
                     continue

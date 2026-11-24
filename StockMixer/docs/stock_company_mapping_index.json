@@ -1,0 +1,12 @@
+{
+  "kind": "stock_company_name_catalog_index_v1",
+  "created_at": "2026-11-18T18:43:58.224847+00:00",
+  "catalog": "outputs/artifacts/news/security_catalog/20261119_023830_NASDAQ_NYSE_SP500_company_names_v1/catalog",
+  "sources": "outputs/artifacts/news/security_catalog/20261119_023830_NASDAQ_NYSE_SP500_company_names_v1/sources",
+  "catalog_manifest_sha256": "d5fe924fd6a3a685e5a1fd2393adf6e094db3f0ae9497cd9f5f780cf16e5f997",
+  "mapping_csv_sha256": "b962792fc792b894b4b6f8a19b3b5d862d64693e14bf85eeca13d325b41d7cdc",
+  "named_rows": 3237,
+  "unresolved_names": 0,
+  "historical_identity_auto_promoted": false,
+  "note": "Source-backed reference names; no approval of full historical identity or company-news routing."
+}

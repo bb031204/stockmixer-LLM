@@ -45,6 +45,12 @@ def freeze_export(batch, root, require_complete=False):
     ids = sorted(p.stem for p in (source/'data/US').glob('*.json'))
     if not ids:
         raise ValueError('No exported records yet')
+    completed_count = progress.get('status_counts', {}).get('completed')
+    if type(completed_count) is not int or completed_count < len(ids):
+        raise ValueError('Export count is inconsistent with completed upstream records')
+    partial = bool(progress['pending'] or live['pending'] or len(ids) != completed_count)
+    if require_complete and partial:
+        raise ValueError('Completed upstream records have not all been exported')
     # Each article is independently checked against its published audit and proof by adapt_snapshot.
     # Read twice: a concurrent re-export must fail rather than silently produce a mixed snapshot.
     for sid in ids:
@@ -52,7 +58,9 @@ def freeze_export(batch, root, require_complete=False):
         analysis = json.loads(analysis_path.read_text(encoding='utf-8'))
         if analysis.get('status') != 'completed' or analysis.get('fingerprint') != run['fingerprint']:
             raise ValueError('Uncommitted or wrong-run article: '+sid)
-        for rel in ['data/US/'+sid+'.json', 'audit/'+sid+'.json', 'evidence/'+sid+'.json']:
+        relatives=['data/US/'+sid+'.json', 'audit/'+sid+'.json', 'evidence/'+sid+'.json']
+        if (source/'data/GLOBAL'/(sid+'.json')).is_file():relatives.append('data/GLOBAL/'+sid+'.json')
+        for rel in relatives:
             p = source/rel
             body = p.read_bytes()
             pins[str(p)] = hashlib.sha256(body).hexdigest()
@@ -69,7 +77,8 @@ def freeze_export(batch, root, require_complete=False):
     info = {'run': run, 'export_progress_at_start': progress, 'live_progress_at_start': live,
             'run_file_sha256':digest_file(batch/'run.json'),
             'frozen_exported_articles': len(ids), 'source_ids': ids,
-            'partial': len(ids) != run['total'], 'diagnostic_only': True,
+            'partial': partial, 'diagnostic_only': True,
+            'excluded_review_articles': progress.get('status_counts', {}).get('needs_review', 0),
             'newer_unexported_analyses_excluded': True, 'source_files_sha256': pins}
     dump(root/'frozen_inputs.json', info)
     return target, info
@@ -312,7 +321,9 @@ def coverage_check(project, base, llm, root, axes, dictionary, tables, reference
     result={'frozen':{k:v for k,v in frozen.items() if k not in ('source_files_sha256','source_ids')},
             'input_status_counts':input_counts,'industry_scope_reviews':scope,'datasets':stats,
             'rows':all_rows,'historical_only_rows':historical_rows,
-            'warning':'Snapshot is partial until all 1948 articles are committed/exported. Counts cannot be extrapolated to the entire corpus. Fresh FinBERT features/panels have not been generated.'}
+            'warning':('Incomplete upstream/export snapshot; counts cannot be extrapolated to the entire corpus. '
+                       if frozen['partial'] else 'All completed upstream articles were exported; needs_review records remain excluded. ')
+                      +'Fresh FinBERT features/panels have not been generated.'}
     dump(root/'coverage_check.json',result)
     return result
 
@@ -337,7 +348,8 @@ def fusion_check(project,llm,root,steps=3):
     if state is None:raise ValueError('Unsupported checkpoint state key: '+','.join(checkpoint))
     backbone.load_state_dict(state)
     torch.manual_seed(config['training']['torch_seed'])
-    model=StockMixerWithNews(backbone,**{k:llm['fusion'][k] for k in ('news_dim','hidden_dim','dropout','freeze_backbone','enabled_channels')})
+    model=StockMixerWithNews(backbone,**{k:llm['fusion'][k] for k in ('news_dim','hidden_dim','dropout','freeze_backbone','enabled_channels')},
+        market_interaction=llm['fusion'].get('market_interaction','none'))
     before={k:v.detach().clone() for k,v in model.state_dict().items()}
     optimizer=torch.optim.Adam([p for p in model.parameters() if p.requires_grad],lr=llm['training']['learning_rate'])
     # Functional probe: real stock window/labels, synthetic features, all masks active.
@@ -482,7 +494,10 @@ def write_report(root,mapping,coverage,fusion):
                 '参考行业无历史有效期，只能用于探索性回溯实验；不能当作真实历史行业成员。未匹配明细见 `unmatched_stock_industry.csv`。','']
     if coverage:
         f=coverage['frozen'];count=f['frozen_exported_articles'];total=f['run']['total']
-        lines+=['## 2. 三通道覆盖','',f'本次冻结已导出的 {count}/{total} 篇新闻。上游采样时已处理 {f["live_progress_at_start"]["processed_total"]} 篇；尚未导出的结果未混入本统计。',
+        live=f['live_progress_at_start']
+        processed=live.get('processed_total',live.get('processed',f['export_progress_at_start'].get('processed','unknown')))
+        excluded=f.get('excluded_review_articles',f['export_progress_at_start'].get('status_counts',{}).get('needs_review',0))
+        lines+=['## 2. 三通道覆盖','',f'本次冻结已导出的 {count}/{total} 篇新闻。上游采样时已处理 {processed} 篇；待复核排除 {excluded} 篇；尚未导出的结果未混入本统计。',
                 '这些是编码前的映射覆盖，不是已经生成的 FinBERT 训练特征。新快照的 FinBERT 和正式面板尚未重建。',
                 '按预测目标日期划分；一条新闻跨多个决策日仍按篇数去重。有效格子还要求完整价格窗口及标签有效。','',
                 '|数据集|通道|训练篇数|验证篇数|测试篇数|训练有效股票日格子|','|---|---|---:|---:|---:|---:|']
@@ -492,7 +507,9 @@ def write_report(root,mapping,coverage,fusion):
                 lines.append(f'|{ds}|{ch}|{rows["train"]["mapped_unique_articles"]}|{rows["validation"]["mapped_unique_articles"]}|{rows["test"]["mapped_unique_articles"]}|{rows["train"]["valid_price_label_cells"]}|')
         lines+=['','`coverage.csv` 另列原始代码实际训练候选范围，包含前16个验证目标；`coverage_verified_historical_only.csv` 排除无日期参考成员。',
                 '日期/证据/身份拒绝原因见 `coverage_check.json` 和 `unresolved_relations.jsonl`；逐文章分配见各数据集 `*_mapped_news_ledger.jsonl`。',
-                '**部分批次无法代表1948篇全库覆盖。全部重处理完成后必须重新检查；即使映射有覆盖，也仍须完成真实 FinBERT 编码及训练期 PCA 秩验证。**','']
+                ('**部分批次不能代表全库覆盖，全部完成后必须重新检查。**' if f['partial'] else
+                 '**全量已处理批次中的成功记录已导出；待复核记录不参与训练。**')+
+                ' 即使映射有覆盖，也仍须完成真实 FinBERT 编码及训练期 PCA 秩验证。','']
         for ds,stats in coverage['datasets'].items():
             lines.append(f'- {ds}：本快照训练期 PCA 候选新闻 {stats["pre_encoding_train_pca_candidate_articles"]} 篇；当前 PCA 维度 {stats["pca_components"]}；样本数上界是否足够：{stats["pca_sample_count_sufficient_upper_bound"]}。尚未做真实编码及秩验证。')
         lines.append('')

@@ -122,8 +122,11 @@ def load_llm_config(path):
     integer(p['lookback_sessions'],'lookback_sessions',1)
     finite_number(p['decay_tau_sessions'],'decay_tau_sessions',strictly_positive=True)
     finite_number(p['simulated_latency_seconds'],'simulated_latency_seconds',minimum=0)
-    mapping(c['fusion'],('enabled_channels','news_dim','hidden_dim','dropout','freeze_backbone'),'fusion')
     fusion=c['fusion']
+    mapping({k:v for k,v in fusion.items() if k!='market_interaction'} if isinstance(fusion,dict) else fusion,
+        ('enabled_channels','news_dim','hidden_dim','dropout','freeze_backbone'),'fusion')
+    if fusion.get('market_interaction','none') not in ('none','backbone_state'):
+        raise ValueError('fusion.market_interaction must be none or backbone_state')
     channels=fusion['enabled_channels']
     if not isinstance(channels,list) or not channels or not all(isinstance(v,str) for v in channels) or len(set(channels))!=len(channels) or not set(channels)<={'company','industry','market'}:
         raise ValueError('fusion.enabled_channels must be nonempty, unique known channels')

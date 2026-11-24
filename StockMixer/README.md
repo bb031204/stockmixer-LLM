@@ -32,3 +32,15 @@ python scripts/20_train_test.py
 当前配置为NASDAQ、原始`original_reproduction`与`retrospective`探索性实验，启用市场和行业通道。原始训练候选存在验证标签重叠；无日期行业参考成员也不等同于真实历史成员，不得称为无泄漏PIT。切换strict须准备同协议数据及E0。
 
 训练、测试与自动预测统一保存在`outputs/YYYYMMDD_HHMMSS_数据集_E0或fusion/`；新闻准备及完整验收位于`outputs/artifacts/news/`。详细检查口径见[最终验收说明](docs/FINAL_NEWS_ACCEPTANCE.md)。
+
+
+新闻采集直存、行业参考补充及实际覆盖边界，见 [2026-11-19 接入更新](docs/NEWS_UPGRADE_20261119.md)。本次仅数据接入升级；尚未运行新快照FinBERT全量编码与训练。
+
+
+2026-11-20新增分类体系衔接和语义证据回放，实际覆盖变化及旧库是否需重处理，见 [语义映射更新](docs/SEMANTIC_MAPPING_20261120.md)。
+
+
+新闻字典、股票及行业映射复核：[2026-11-21说明](docs/MAPPING_RECHECK_20261121.md)。
+
+
+2026-11-21第二轮：新增69条有来源的SEC参考分类；修复首次发现时间、JSON/审计一致性和导出清单变化检查。详见[映射及采集复核说明](docs/MAPPING_CRAWLER_RECHECK_20261121_ROUND2.md)。本轮未启动采集、retrace或训练。
