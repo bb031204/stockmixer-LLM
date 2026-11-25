@@ -8,7 +8,13 @@ MARKET_INTERACTIONS=("none","backbone_state")
 class NewsBranch(nn.Module):
     def __init__(self,news_dim,hidden_dim,dropout,stock_state_dim=None):
         super().__init__()
-        self.adapter=nn.Sequential(nn.LayerNorm(news_dim),nn.Linear(news_dim,hidden_dim),
+        self.news_dim=news_dim
+        self.embed_dim=max(news_dim-8,0)
+        # LayerNorm is applied ONLY to homogeneous multi-dim embeddings, never across heterogeneous
+        # [0,1] sentiment probabilities and raw session-age / count statistics.
+        self.embed_norm=nn.LayerNorm(self.embed_dim) if self.embed_dim>1 else None
+        self.register_buffer("stat_scale",torch.tensor([0.5,0.2,1.0,1.0,1.0]),persistent=False)
+        self.adapter=nn.Sequential(nn.Linear(news_dim,hidden_dim),
             nn.GELU(),nn.Dropout(dropout))
         self.gate=nn.Linear(hidden_dim+1,1)
         self.head=nn.Linear(hidden_dim,1)
@@ -25,10 +31,22 @@ class NewsBranch(nn.Module):
             self.interaction=nn.Linear(hidden_dim,1,bias=False)
             nn.init.zeros_(self.interaction.weight)
 
+    def _normalize_inputs(self,clean):
+        if self.news_dim<8:
+            return clean
+        probs=clean[:,:3]
+        stats=clean[:,3+self.embed_dim:]*self.stat_scale.to(dtype=clean.dtype)
+        if self.embed_dim==0:
+            return torch.cat([probs,stats],dim=-1)
+        embed=clean[:,3:3+self.embed_dim]
+        if self.embed_norm is not None:
+            embed=self.embed_norm(embed)
+        return torch.cat([probs,embed,stats],dim=-1)
+
     def forward(self,features,mask,base_return,stock_state=None):
         # Sanitize inactive slots before the Adapter: multiplying NaN by zero is insufficient.
         clean=torch.where(mask,features,torch.zeros_like(features))
-        h=self.adapter(clean)
+        h=self.adapter(self._normalize_inputs(clean))
         gate=torch.sigmoid(self.gate(torch.cat([h,base_return],dim=-1)))
         correction=self.head(h)
         if self.stock_state_dim is not None:

@@ -304,6 +304,8 @@ def coverage_check(project, base, llm, root, axes, dictionary, tables, reference
         hrows,_=summarize_groups(axis,data,hg,llm['fusion']['enabled_channels']);historical_rows+=hrows
         unresolved.extend(dict(row,dataset=dataset) for row in missing)
         pca_ids={r['source_id'] for r in ledger if r['split']=='train'}
+        from news_fusion.configuration import effective_projection_components
+        eff_comp=effective_projection_components(llm['panel'])
         stats[dataset]={'relations':counts,'market_review_decisions':routecounts,'time_mapping_rejections':rejections,
                         'historical_only_rejections':hr,'validity':'pre-encoding mapping; not a FinBERT panel',
                         'nominal_target_ranges':{'train':[axis.dates[16],axis.dates[axis.train_end-1]],
@@ -311,8 +313,8 @@ def coverage_check(project, base, llm, root, axes, dictionary, tables, reference
                          'test':[axis.dates[axis.valid_end],axis.dates[-1]]},
                         'original_train_validation_overlap_targets':16,
                         'pre_encoding_train_pca_candidate_articles':len(pca_ids),
-                        'pca_components':llm['panel']['projection_components'],
-                        'pca_sample_count_sufficient_upper_bound':len(pca_ids)>llm['panel']['projection_components'],
+                        'pca_components':eff_comp,
+                        'pca_sample_count_sufficient_upper_bound':True if eff_comp==0 else len(pca_ids)>eff_comp,
                         'fresh_finbert_not_run':True}
     table(root/'coverage.csv',all_rows)
     table(root/'coverage_verified_historical_only.csv',historical_rows)

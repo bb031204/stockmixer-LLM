@@ -153,6 +153,7 @@ def main(argv=None):
             export_schedule(axis,args.output)
             print("Decision schedule exported; original data unchanged.")
         else:
+            from .configuration import effective_projection_components
             from .panel import build_panel
             schedule=Schedule(axis,read_records(args.schedule))
             settings=config["panel"]
@@ -168,7 +169,7 @@ def main(argv=None):
                 args.output,mode=settings["mode"],projection=args.projection or settings["projection"],
                 lookback_sessions=settings["lookback_sessions"],tau=settings["decay_tau_sessions"],
                 latency_seconds=settings["simulated_latency_seconds"],seed=settings["projection_seed"],
-                decision_lookback=settings.get("decision_lookback",16),market_routes=market_routes,components=settings['projection_components'])
+                decision_lookback=settings.get("decision_lookback",16),market_routes=market_routes,components=effective_projection_components(settings))
             print(json.dumps({"dataset":result["dataset"],"mode":result["mode"],"coverage":result["coverage"]},indent=2))
     else:
         from .dataset import NewsPanel

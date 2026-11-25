@@ -137,10 +137,12 @@ def audit_panel(panel,data,config,feature_dir):
     # Refit on exactly the original nominal-training article set; verify the stored PCA, not only its metadata.
     start=config['panel']['decision_lookback']-1;end=panel.axis.train_end-1
     eligible=sorted({byid[r['source_id']]['embedding_row'] for r in rows if start<=r['decision_idx']<end})
+    from .configuration import effective_projection_components
     from .panel import compress
-    mean,matrix,info=compress(vectors,eligible,config['panel']['projection_components'],config['panel']['projection'],config['panel']['projection_seed'])
+    eff_components=effective_projection_components(config['panel'])
+    mean,matrix,info=compress(vectors,eligible,eff_components,config['panel']['projection'],config['panel']['projection_seed'])
     saved=np.load(panel.directory/'embedding_transform.npz',allow_pickle=False)
-    if not np.allclose(saved['mean'],mean,atol=1e-5,rtol=1e-4) or not np.allclose(saved['components'],matrix,atol=1e-5,rtol=1e-4):
+    if saved['components'].shape!=matrix.shape or not np.allclose(saved['mean'],mean,atol=1e-5,rtol=1e-4) or not np.allclose(saved['components'],matrix,atol=1e-5,rtol=1e-4):
         raise ValueError('Stored projection differs from independent training-only fit')
     if panel.manifest['transform'].get('eligible_training_articles')!=len(eligible):raise ValueError('PCA article count mismatch')
     expected_hash=digest(sorted(a['source_id'] for a in byid.values() if a.get('embedding_row') in eligible))

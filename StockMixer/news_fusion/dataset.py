@@ -13,7 +13,7 @@ class NewsPanel:
         self.manifest=json.loads((directory/"manifest.json").read_text(encoding="utf-8"))
         m=self.manifest
         width=m.get('feature_dim')
-        if m.get("schema_version")!=SCHEMA or m.get("kind")!="daily_news_panel" or type(width) is not int or not 9<=width<=776:
+        if m.get("schema_version")!=SCHEMA or m.get("kind")!="daily_news_panel" or type(width) is not int or not 8<=width<=776:
             raise ValueError("Unsupported panel schema.")
         if 'feature_names' in m and len(m['feature_names'])!=width:
             raise ValueError('News feature names/dimension mismatch')
@@ -68,6 +68,8 @@ class NewsPanel:
             raise ValueError('Panel relation hashes differ from historical evidence')
         if manifest.get('reference_memberships_enabled') and self.manifest.get('mode')!='retrospective':
             raise ValueError('Reference industry memberships are forbidden in observed PIT')
+        if manifest.get('edgar_8k_sic_retrospective_only') and self.manifest.get('mode')!='retrospective':
+            raise ValueError('Bracketed SEC-SIC interval interpolation is forbidden in observed PIT')
         return manifest
 
     def assert_compatible(self,eod_shape,stock_uids,dates):

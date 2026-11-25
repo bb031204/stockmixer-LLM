@@ -45,6 +45,8 @@ def relationship_valid(link,date,published_date,cutoff,mode,relation_time_basis=
     if link.get('verification_status') == 'reference_only':
         return (mode == 'retrospective' and link.get('membership_basis') == 'undated_dataset_reference'
                 and link.get('historical_validity_verified') is False and bool(link.get('mapping_source')))
+    if link.get('validity_basis') == 'sec_8k_index_sic_bracketed_interpolation' and mode != 'retrospective':
+        return False
     if link.get("verification_status")!="verified" or not link.get("mapping_source"):
         return False
     def day(value):
@@ -83,7 +85,31 @@ def relationship_valid(link,date,published_date,cutoff,mode,relation_time_basis=
             return False
     return True
 
+def _valid_unit_score(value):
+    return (not isinstance(value,bool) and isinstance(value,(int,float,np.integer,np.floating))
+            and np.isfinite(value) and 0.0<=float(value)<=1.0)
+
+def _entry_strength(article,link):
+    """Extract [0,1] signal strength with explicit provenance (verified importance or bound source_confidence)."""
+    if article.get("importance_verified") is True and _valid_unit_score(article.get("importance")):
+        return float(article["importance"]),"verified_article_importance"
+    if isinstance(link,dict):
+        meta=link.get("impact_metadata")
+        if isinstance(meta,dict) and _valid_unit_score(meta.get("importance")):
+            return float(meta["importance"]),"impact_metadata_importance"
+        if _valid_unit_score(link.get("source_confidence")):
+            return float(link["source_confidence"]),"channel_source_confidence"
+        claims=link.get("scope_claims")
+        if isinstance(claims,list):
+            scores=[float(c["source_confidence"]) for c in claims
+                    if isinstance(c,dict) and _valid_unit_score(c.get("source_confidence"))]
+            if scores:
+                return max(scores),"scope_claim_source_confidence"
+    return None,None
+
 def compress(vectors,eligible,components=32,method="pca",seed=1234):
+    if components==0:
+        return np.zeros(768,dtype=np.float32),np.zeros((0,768),dtype=np.float32),{"fit_mode":"disabled","fitted_articles":0}
     if method=="random_projection":
         matrix=np.random.RandomState(seed).normal(size=(components,768)).astype(np.float32)/np.sqrt(components)
         return np.zeros(768,dtype=np.float32),matrix,{"fit_mode":"fixed_random_projection","seed":seed,"fitted_articles":0}
@@ -112,7 +138,7 @@ def build_panel(axis,schedule,feature_dir,links,memberships,output,mode="retrosp
     integer(decision_lookback,"decision_lookback",1,axis.train_end-1)
     finite_number(tau,"decay tau",strictly_positive=True)
     finite_number(latency_seconds,"simulated latency",minimum=0)
-    integer(components,'projection_components',1,768)
+    integer(components,'projection_components',0,768)
     width=components+8
     stats_start=components+3
     feature_names=FEATURE_NAMES[:3]+['embedding_'+str(i) for i in range(components)]+FEATURE_NAMES[-5:]
@@ -132,6 +158,9 @@ def build_panel(axis,schedule,feature_dir,links,memberships,output,mode="retrosp
     reference_only = any(m.get('verification_status')=='reference_only' for m in memberships)
     if reference_only and mode!='retrospective':
         raise ValueError('Undated reference industry membership is retrospective-only')
+    bracketed_sic = any(m.get('validity_basis')=='sec_8k_index_sic_bracketed_interpolation' for m in memberships)
+    if bracketed_sic and mode!='retrospective':
+        raise ValueError('Bracketed SEC-SIC interval interpolation is retrospective-only')
     reviewed_market=None
     routing_manifest=None
     routing_source_hash=None
@@ -288,8 +317,10 @@ def build_panel(axis,schedule,feature_dir,links,memberships,output,mode="retrosp
                         continue
                 exposure=finite_number(mapping.get('exposure_weight',1.0) if mapping else 1.0,'exposure_weight',strictly_positive=True)
                 if exposure>1:raise ValueError('exposure_weight must be <= 1')
+                strength,strength_basis=_entry_strength(a,link)
                 entry={"article":a,"age":t-published_session,"first_session":first,'exposure':exposure,
-                    "inferred":bool(link and link.get("evidence_type")=="inferred")}
+                    "inferred":bool(link and link.get("evidence_type")=="inferred"),
+                    "strength":strength,"strength_basis":strength_basis}
                 key=(channel,stock,t)
                 content_hash=a["input_text_hash"]
                 existing=groups[key].get(content_hash)
@@ -297,6 +328,9 @@ def build_panel(axis,schedule,feature_dir,links,memberships,output,mode="retrosp
                     # Prefer explicit over inferred when the same article reaches a stock by multiple mappings.
                     existing["inferred"]=existing["inferred"] and entry["inferred"]
                     existing['exposure']=max(existing['exposure'],exposure)
+                    if strength is not None and (existing["strength"] is None or strength>existing["strength"]):
+                        existing["strength"]=strength
+                        existing["strength_basis"]=strength_basis
                     continue
                 groups[key][content_hash]=entry
                 accepted_ids.add(a["source_id"])
@@ -334,6 +368,7 @@ def build_panel(axis,schedule,feature_dir,links,memberships,output,mode="retrosp
         raise ValueError("Nonfinite compressed embeddings.")
     n,total=len(axis.stock_uids),len(axis.dates)
     coverage={}
+    strength_bases=Counter()
     with new_artifact(output) as directory:
         data,masks={},{}
         for channel in CHANNELS:
@@ -357,14 +392,17 @@ def build_panel(axis,schedule,feature_dir,links,memberships,output,mode="retrosp
                 arows=[e["article"] for e in entries]
                 row=np.zeros(width,dtype=np.float32)
                 row[:3]=weights@np.array([[a["p_positive"],a["p_negative"],a["p_neutral"]] for a in arows])
-                row[3:stats_start]=weights@compact[[a["embedding_row"] for a in arows]]
+                if components>0:
+                    row[3:stats_start]=weights@compact[[a["embedding_row"] for a in arows]]
                 row[stats_start]=np.log1p(len(set(events)) if events is not None else sum(e['exposure'] for e in entries))
                 row[stats_start+1]=np.mean([e["age"] for e in entries])
                 row[stats_start+2]=np.mean([e["inferred"] for e in entries])
-                importance=[float(a["importance"]) for a in arows if a.get("importance_verified") is True
-                    and isinstance(a.get("importance"),(int,float)) and np.isfinite(a["importance"]) and 0<=a["importance"]<=1]
-                row[stats_start+3]=np.mean(importance) if importance else 0
-                row[stats_start+4]=len(importance)/len(entries)
+                strengths=[e["strength"] for e in entries if e["strength"] is not None]
+                for e in entries:
+                    if e["strength_basis"] is not None:
+                        strength_bases[e["strength_basis"]]+=1
+                row[stats_start+3]=np.mean(strengths) if strengths else 0
+                row[stats_start+4]=len(strengths)/len(entries)
                 loc=t if channel=="market" and not market_per_stock else (stock,t)
                 data[channel][loc]=row
                 masks[channel][loc]=1
@@ -407,6 +445,15 @@ def build_panel(axis,schedule,feature_dir,links,memberships,output,mode="retrosp
             routing_metadata={"manifest_sha256":routing_source_hash,
                 "source_snapshot_manifest_sha256":routing_manifest["source_input"]["snapshot_manifest_sha256"],
                 "accepted_routes":routing_manifest["accepted_routes"],"decisions":routing_manifest["decisions"]}
+        edgar_bases = sorted({m['validity_basis'] for m in memberships if str(m.get('validity_basis', '')).startswith('sec_8k_index_sic_')})
+        edgar_policy = (relations_manifest or {}).get('edgar_8k_sic_policy')
+        if edgar_policy is None and len(edgar_bases) == 1:
+            from .edgar_8k_sic import VALIDITY_BASIS as EDGAR_VALIDITY_BASIS
+            edgar_policy = next((p for p, b in EDGAR_VALIDITY_BASIS.items() if b == edgar_bases[0]), None)
+        membership_policy = 'undated_reference_exploration' if reference_only else 'verified_historical'
+        if edgar_bases:
+            suffix = 'edgar_8k_sic_' + (edgar_policy or edgar_bases[0].removeprefix('sec_8k_index_sic_'))
+            membership_policy = ('undated_reference_exploration+' + suffix) if reference_only else suffix
         manifest={"schema_version":SCHEMA,"kind":"daily_news_panel","created_at":now(),
             "dataset":axis.dataset,"stock_axis_hash":axis.stock_hash,"trading_dates_hash":axis.date_hash,
             "mode":mode,"historical_model_replay":mode!="observed_pit","feature_names":feature_names,
@@ -418,11 +465,13 @@ def build_panel(axis,schedule,feature_dir,links,memberships,output,mode="retrosp
             "market_routing":routing_metadata,
             "market_quality":quality,
             'historical_relations_verified':relations_manifest is not None,
-            'industry_membership_policy':'undated_reference_exploration' if reference_only else 'verified_historical',
+            'industry_membership_policy':membership_policy,
             'historical_industry_membership_verified':not reference_only,
             'exploratory_reference_stocks':len({m['stock_uid'] for m in memberships if m.get('verification_status')=='reference_only'}),
             'relations_manifest_sha256':relations_manifest_sha,
             "feature_dim":width,"n_stocks":n,"n_dates":total,"coverage":coverage,
+            "strength_feature_policy":"verified_importance_or_uncalibrated_channel_source_confidence",
+            "strength_basis_counts":dict(strength_bases),
             "lookback_sessions":lookback_sessions,"decay_tau_sessions":tau,"simulated_latency_seconds":latency_seconds,
             "age_basis":"first publication-eligible session, not delayed encoding completion",
             "prehistory_policy":"exclude publications before first dataset date; no age clipping to zero",
@@ -432,6 +481,12 @@ def build_panel(axis,schedule,feature_dir,links,memberships,output,mode="retrosp
             "baseline_training_modified":False,"news_sample_index":"decision_idx=offset+lookback-1; steps=1",
             "source_code_sha256":{p.name:digest_file(p) for p in Path(__file__).parent.glob("*.py")},
             "files":file_manifest(directory)}
+        if edgar_bases:
+            manifest.update(
+                edgar_8k_sic_policy=edgar_policy,
+                edgar_8k_sic_validity_bases=edgar_bases,
+                edgar_8k_sic_retrospective_only=bracketed_sic,
+            )
         write_json(directory/"manifest.json",manifest)
         if routing_manifest is not None:
             from .routing import assert_panel_routes

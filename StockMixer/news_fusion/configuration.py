@@ -24,6 +24,10 @@ def boolean(value,label):
         raise ValueError(label+' must be boolean')
 
 
+def effective_projection_components(panel_settings):
+    return int(panel_settings['projection_components']) if panel_settings.get('use_embedding', True) else 0
+
+
 def read_yaml(path):
     value=yaml.safe_load(Path(path).read_text(encoding='utf-8-sig'))
     if not isinstance(value,dict):
@@ -80,11 +84,14 @@ def load_llm_config(path):
     for key in ('industry_batch_artifact','industry_batch_base_snapshot','industry_batch_snapshot_output','industry_batch_legacy_snapshot'):
         c['pipeline'].setdefault(key,None)
     c['pipeline'].setdefault('allow_automated_industry_scope',False)
-    # market_channel 为可选段：缺省时不加入配置，避免改变已有流水线状态的配置指纹。
-    mapping({k:v for k,v in c.items() if k!='market_channel'},('industry_dictionary','historical_master','schema_version','news_root','adapted_snapshot','baseline_checkpoint','panels','market_routes','review','finbert','panel','fusion','training','pipeline'),'llm config')
+    # market_channel / edgar_8k_sic 为可选段：缺省时不加入配置，避免改变已有流水线状态的配置指纹。
+    mapping({k:v for k,v in c.items() if k not in ('market_channel','edgar_8k_sic')},('industry_dictionary','historical_master','schema_version','news_root','adapted_snapshot','baseline_checkpoint','panels','market_routes','review','finbert','panel','fusion','training','pipeline'),'llm config')
     if c.get('market_channel') is not None:
         from .market_quality import validate_settings as validate_market_channel
         validate_market_channel(c['market_channel'])
+    if c.get('edgar_8k_sic') is not None:
+        from .edgar_8k_sic import validate_settings as validate_edgar_8k_sic
+        validate_edgar_8k_sic(c['edgar_8k_sic'])
     validate_settings(c['pipeline'])
     validate_review_settings(c['review'])
     if c['schema_version']!='stockmixer_llm_config_v1':
@@ -110,12 +117,15 @@ def load_llm_config(path):
     if re.fullmatch(r'cpu|cuda(?::\d+)?',f['device']) is None:
         raise ValueError('finbert.device must be cpu, cuda or cuda:<index>')
     p=c['panel']
+    p.setdefault('use_embedding',True)
     p.setdefault('projection_components',32)
     p.setdefault('relation_time_basis','decision_and_event')
     if p['relation_time_basis'] not in ('decision_and_event','event_date'):
         raise ValueError('Unknown panel relation_time_basis')
-    mapping(p,('relation_time_basis','decision_lookback','mode','projection','projection_seed','projection_components','lookback_sessions','decay_tau_sessions','simulated_latency_seconds'),'panel')
-    components=integer(p['projection_components'],'projection_components',1,768)
+    mapping(p,('use_embedding','relation_time_basis','decision_lookback','mode','projection','projection_seed','projection_components','lookback_sessions','decay_tau_sessions','simulated_latency_seconds'),'panel')
+    boolean(p['use_embedding'],'panel.use_embedding')
+    components=integer(p['projection_components'],'projection_components',1 if p['use_embedding'] else 0,768)
+    effective_components=effective_projection_components(p)
     if p['decision_lookback']!=16 or isinstance(p['decision_lookback'],bool) or p['mode'] not in ('retrospective','simulated_pit','observed_pit') or p['projection'] not in ('pca','random_projection'):
         raise ValueError('Unsupported panel window/time/projection')
     integer(p['projection_seed'],'projection_seed',0,2**32-1)
@@ -130,8 +140,11 @@ def load_llm_config(path):
     channels=fusion['enabled_channels']
     if not isinstance(channels,list) or not channels or not all(isinstance(v,str) for v in channels) or len(set(channels))!=len(channels) or not set(channels)<={'company','industry','market'}:
         raise ValueError('fusion.enabled_channels must be nonempty, unique known channels')
-    if fusion['freeze_backbone'] is not True or integer(fusion['news_dim'],'news_dim',9,776)!=components+8:
-        raise ValueError('Fusion requires a frozen backbone and news_dim=projection_components+8')
+    expected_news_dim=effective_components+8
+    if fusion['news_dim']=='auto':
+        fusion['news_dim']=expected_news_dim
+    if fusion['freeze_backbone'] is not True or integer(fusion['news_dim'],'news_dim',8,776)!=expected_news_dim:
+        raise ValueError('Fusion requires a frozen backbone and news_dim matching enabled panel features (8 when use_embedding=false, projection_components+8 when true)')
     integer(fusion['hidden_dim'],'hidden_dim',1)
     if not 0<=finite_number(fusion['dropout'],'dropout',minimum=0)<1:
         raise ValueError('Fusion dropout must be below 1')
@@ -224,6 +237,8 @@ def compile_config(project,path,raw,dataset=None):
             validate_panel_settings(panel,llm,Axis.load(axis_path))
             del panel
     fusion=copy.deepcopy(llm['fusion']) if llm else {'enabled_channels':['market'],'news_dim':40,'hidden_dim':32,'dropout':0.,'freeze_backbone':True}
+    if llm and fusion.get('news_dim')=='auto':
+        fusion['news_dim']=effective_projection_components(llm['panel'])+8
     fusion['time_mode']=llm['panel']['mode'] if llm else 'retrospective'
     training=dict(t,selection_metric='val_loss',test_policy='per_epoch',metric_protocol='stockmixer_original')
     if llm:

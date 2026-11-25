@@ -69,7 +69,8 @@ def funnel(panel):
             "memberships": {"rows": len(members), "stocks": len({m["stock_uid"] for m in members}),
                             "codes": dict(Counter(m["industry_key"] for m in members)),
                             "validity_days": {str(k): v for k, v in membership_days.items()},
-                            "status": dict(Counter(m.get("verification_status") for m in members))},
+                            "status": dict(Counter(m.get("verification_status") for m in members)),
+                            "validity_basis": dict(Counter(m.get("validity_basis") or m.get("membership_basis") for m in members))},
             "relation_codes_without_members": dict(missing_codes.most_common()),
             "relation_codes": dict(Counter(r["industry_key"] for r in verified).most_common())}
 

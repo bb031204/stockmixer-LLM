@@ -281,17 +281,35 @@ def resolve_relations(axis, articles, securities, memberships, aliases, policy=N
     return links, memberships, unresolved, dict(counts)
 
 
-def build_relations(axis, articles, paths, output, provenance, policy=None, dictionary=None, reference_sources=None):
+def build_relations(axis, articles, paths, output, provenance, policy=None, dictionary=None, reference_sources=None, edgar_8k_sic_artifact=None):
     if provenance.get('mode')!='verified_snapshot' or re.fullmatch('[a-f0-9]{64}',str(provenance.get('snapshot_manifest_sha256'))) is None:
         raise ValueError('Historical relations require a pinned verified snapshot')
     tables = [read_records(path) if path else [] for path in paths]
     links, members, unresolved, counts = resolve_relations(axis, articles, *tables, policy=policy,dictionary=dictionary)
+    edgar_manifest=None
+    edgar_manifest_sha=None
+    if edgar_8k_sic_artifact is not None:
+        if dictionary is None:raise ValueError('8-K SEC-SIC membership requires a pinned dictionary')
+        from .edgar_8k_sic import verify_artifact as verify_edgar_sic, merge_memberships as merge_edgar_sic
+        edgar_dir=Path(edgar_8k_sic_artifact)
+        edgar_manifest_sha=digest_file(edgar_dir/'manifest.json')
+        edgar_members,edgar_manifest=verify_edgar_sic(edgar_dir,axis=axis,dictionary=dictionary)
+        members=merge_edgar_sic(members,edgar_members)
     if reference_sources is not None:
         if dictionary is None:raise ValueError('Reference membership requires a pinned dictionary')
         from .reference_membership import memberships as reference_members,add_references
         refs=reference_members(axis,dictionary,*reference_sources,dictionary.manifest['created_at'])
         members=add_references(members,refs)
     with new_artifact(output) as directory:
+        if edgar_8k_sic_artifact is not None:
+            import shutil
+            edgar_dir=Path(edgar_8k_sic_artifact)
+            for src_name,dst_name in (('observations.jsonl','edgar_8k_sic_observations.jsonl'),
+                                      ('industry_memberships.jsonl','edgar_8k_sic_industry_memberships.jsonl'),
+                                      ('manifest.json','edgar_8k_sic_manifest.json')):
+                shutil.copy2(edgar_dir/src_name,directory/dst_name)
+            if digest_file(directory/'edgar_8k_sic_manifest.json')!=edgar_manifest_sha:
+                raise ValueError('8-K SEC-SIC artifact changed during relation publication')
         if reference_sources is not None:
             import shutil
             for p,n in zip(reference_sources,('reference_archive.tar.gz','reference_sp500.csv')):shutil.copy2(p,directory/n)
@@ -312,6 +330,15 @@ def build_relations(axis, articles, paths, output, provenance, policy=None, dict
                     'source_input': provenance, 'input_sha256': {str(p): digest_file(p) for p in paths if p},
                     'counts': counts, 'unmatched': len(unresolved), 'memberships': len(members),
                     'files': file_manifest(directory)}
+        if edgar_manifest is not None:
+            manifest.update(
+                edgar_8k_sic_enabled=True,
+                edgar_8k_sic_policy=edgar_manifest['policy'],
+                edgar_8k_sic_validity_basis=edgar_manifest['validity_basis'],
+                edgar_8k_sic_max_gap_days=edgar_manifest['max_gap_days'],
+                edgar_8k_sic_retrospective_only=edgar_manifest['retrospective_only'],
+                edgar_8k_sic_manifest_sha256=edgar_manifest_sha,
+            )
         write_json(directory / 'manifest.json', manifest)
     return manifest
 
@@ -339,6 +366,16 @@ def load_relations(directory,axis,manifest_name='manifest.json',prefix=''):
         if dictionary.sha256!=manifest['industry_dictionary_sha256']:raise ValueError('Relation dictionary changed')
     links,members,unmatched,counts=resolve_relations(axis,bindings,records('security_master.jsonl'),
         records('industry_master.jsonl'),records('industry_aliases.jsonl'),policy=manifest.get('mapping_policy'),dictionary=dictionary)
+    if manifest.get('edgar_8k_sic_enabled'):
+        if dictionary is None:raise ValueError('8-K SEC-SIC relation proof requires an embedded dictionary')
+        from .edgar_8k_sic import verify_artifact as verify_edgar_sic, merge_memberships as merge_edgar_sic
+        if digest_file(directory/(prefix+'edgar_8k_sic_manifest.json'))!=manifest.get('edgar_8k_sic_manifest_sha256'):
+            raise ValueError('8-K SEC-SIC relation manifest changed')
+        edgar_members,_=verify_edgar_sic(directory,axis=axis,dictionary=dictionary,
+            expected_policy=manifest.get('edgar_8k_sic_policy'),
+            expected_max_gap_days=manifest.get('edgar_8k_sic_max_gap_days'),
+            manifest_name=prefix+'edgar_8k_sic_manifest.json',prefix=prefix+'edgar_8k_sic_')
+        members=merge_edgar_sic(members,edgar_members)
     if manifest.get('reference_memberships_enabled'):
         from .reference_membership import memberships as reference_members,add_references
         members=add_references(members,reference_members(axis,dictionary,directory/(prefix+'reference_archive.tar.gz'),directory/(prefix+'reference_sp500.csv'),dictionary.manifest['created_at']))
