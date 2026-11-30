@@ -71,6 +71,93 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'changed'):
             completed_retrace(self.batch)
 
+    def test_verification_reports_start_and_completion(self):
+        import io
+        from contextlib import redirect_stdout
+        stream=io.StringIO()
+        with redirect_stdout(stream):result=completed_retrace(self.batch)
+        text=stream.getvalue()
+        self.assertIn('上游快照',text)
+        self.assertIn('上游快照校验完成',text)
+        self.assertIn(str(result['verified_files']),text)
+
+    def test_failed_hash_never_reports_completed(self):
+        import io
+        from contextlib import redirect_stdout
+        (self.batch/'adapted/data/US/article.json').write_text('{}',encoding='utf-8')
+        stream=io.StringIO()
+        with redirect_stdout(stream),self.assertRaises(ValueError):
+            completed_retrace(self.batch)
+        self.assertNotIn('校验完成',stream.getvalue())
+
+    def test_stage_messages_preserve_exact_preparation_order(self):
+        import io
+        from contextlib import redirect_stdout
+        pipeline=self.fake_pipeline()
+        stream=io.StringIO()
+        with patch('news_fusion.launcher.Pipeline',return_value=pipeline),redirect_stdout(stream):
+            self.launcher().run('prepare')
+        self.assertEqual([c.args[0] for c in pipeline.run.call_args_list],list(PREPARATION_STEPS))
+        for index,name in enumerate(PREPARATION_STEPS,1):
+            self.assertIn('[STAGE %d/%d] %s' % (index,len(PREPARATION_STEPS),name),stream.getvalue())
+
+    def test_verification_updates_counter_without_changing_hash_checks(self):
+        manifest=json.loads((self.batch/'manifest.json').read_text())
+        with patch('news_fusion.launcher.CpuProgress') as progress:
+            result=completed_retrace(self.batch)
+        updates=[c.args[0] for c in progress.return_value.update.call_args_list]
+        self.assertEqual(updates,list(range(1,len(manifest['files'])+1))+[len(manifest['files'])])
+        self.assertEqual(result['verified_files'],len(manifest['files']))
+
+    def test_cache_only_encoding_reports_hits_without_new_inference(self):
+        import io
+        from contextlib import redirect_stdout
+        from news_fusion.encoder import encode_articles
+        from tests_news.test_pipeline import article,FakeBackend
+        model=FakeBackend()
+        encode_articles([article()],model,self.root/'first',self.root/'cache')
+        stream=io.StringIO()
+        with redirect_stdout(stream):
+            manifest=encode_articles([article()],model,self.root/'second',self.root/'cache')
+        self.assertEqual(model.calls,1)
+        self.assertEqual(manifest['counts']['cache_hit'],1)
+        self.assertIn('命中1篇',stream.getvalue())
+        self.assertIn('待编码0篇',stream.getvalue())
+
+    def test_stage_heartbeat_emits_wait_and_always_stops(self):
+        import io,threading
+        from contextlib import redirect_stdout
+        from news_fusion.launcher import stage_heartbeat
+        emitted=threading.Event()
+        class Stream(io.StringIO):
+            def write(self,text):
+                result=super().write(text)
+                if '[WAIT]' in text:emitted.set()
+                return result
+        stream=Stream()
+        with redirect_stdout(stream),self.assertRaisesRegex(RuntimeError,'fixture'):
+            with stage_heartbeat('encode',interval=.001):
+                self.assertTrue(emitted.wait(2))
+                raise RuntimeError('fixture')
+        self.assertIn('等待阶段返回',stream.getvalue())
+        self.assertFalse(any(t.name=='preparation-heartbeat' for t in threading.enumerate()))
+
+    def test_stage_heartbeat_suppresses_wait_on_active_output_and_training_start(self):
+        import io,threading,time
+        from contextlib import redirect_stdout
+        from news_fusion.launcher import stage_heartbeat
+        stream=io.StringIO()
+        with redirect_stdout(stream):
+            with stage_heartbeat('train',interval=0.05):
+                for _ in range(4):
+                    print('[CPU] active progress',flush=True)
+                    time.sleep(0.02)
+                self.assertNotIn('[WAIT]',stream.getvalue())
+                print('[WORKFLOW] starting training loop (loading tensors onto device)...',flush=True)
+                time.sleep(0.12)
+        self.assertNotIn('[WAIT]',stream.getvalue())
+        self.assertFalse(any(t.name=='preparation-heartbeat' for t in threading.enumerate()))
+
     def test_manifest_cannot_escape_source_root(self):
         write_json(self.batch/'manifest.json', {'classification_contract': 'dictionary-scope-replacement-1', 'files': {'../secret': 'a'*64}})
         with self.assertRaisesRegex(ValueError, 'escaped'):

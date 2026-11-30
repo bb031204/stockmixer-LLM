@@ -94,6 +94,7 @@ class NewsDimensionTests(unittest.TestCase):
                 llm['finbert'].update(model_id=enc.get('model_id'),max_length=enc.get('max_length'),pooling=enc.get('embedding_method'))
                 llm['market_channel']=None
                 llm['edgar_8k_sic']=None
+                llm['edgar_8k_company']=None
                 llm['fusion']['enabled_channels']=['company']
                 validate_panel_settings(panel,llm,axis)
                 # Toggling use_embedding=True with news_dim='auto' resolves to projection_components+8 and rejects the 8-dim panel.

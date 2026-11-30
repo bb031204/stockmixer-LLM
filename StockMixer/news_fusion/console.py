@@ -140,7 +140,7 @@ def format_number(value, digits=8):
     return text
 
 
-def format_metric(value, digits=3):
+def format_metric(value, digits=4):
     text = format_number(value, digits)
     if text.startswith("0."):
         return text[1:]
@@ -186,6 +186,7 @@ def print_kv_line(title, items):
 def compact_epoch_summary(epoch, total_epochs, train_loss, val_loss, val_perf, test_perf,
                           epoch_time, estimated_remaining, best_epoch, selection_metric, selection_current):
     best_marker = color_text("BEST MODEL", "bright_green") if epoch == best_epoch else "          "
+    select_value = format_loss(selection_current) if selection_metric == "val_loss" else format_metric(selection_current)
     return (
         f"{best_marker} "
         f"Epoch={epoch:03d}/{total_epochs} "
@@ -198,7 +199,7 @@ def compact_epoch_summary(epoch, total_epochs, train_loss, val_loss, val_perf, t
         f"TestIC={format_metric(test_perf['IC'])} "
         f"TestRIC={format_metric(test_perf['RIC'])} "
         f"TestSR={format_metric(test_perf['sharpe5'])} "
-        f"Select={selection_metric}:{format_metric(selection_current)} "
+        f"Select={selection_metric}:{select_value} "
         f"EpochTime={format_duration(epoch_time)} "
         f"ETA={format_duration(estimated_remaining)} "
         f"BestEpoch={best_epoch:03d}"
@@ -243,7 +244,7 @@ def print_training_footer(output,best_epoch,test,total_time,epoch_times):
     output=Path(output)
     print(terminal_rule('-'))
     print(f"Final Test  best={best_epoch:03d} loss={format_loss(test['loss'])} mse={format_loss(test['mse_loss'])} rank={format_loss(test['rank_loss'])}")
-    print(f"Metrics     IC={format_metric(test['IC'])} RIC={format_metric(test['RIC'])} P10={format_metric(test['prec_10'])} SR={format_metric(test['sharpe5'])}")
+    print(f"Metrics     IC={format_metric(test['IC'], 5)} RIC={format_metric(test['RIC'], 5)} P10={format_metric(test['prec_10'], 5)} SR={format_metric(test['sharpe5'], 5)}")
     print_kv_line('OUTPUT',[('total_time',format_duration(total_time)),('avg_epoch',format_duration(float(np.mean(epoch_times))) if epoch_times else 'N/A')])
     for label,path in (('best_model',output/'checkpoints/best_model.pt'),('history',output/'tables/history.csv'),('metrics',output/'tables/metrics.json'),('figures',output/'figures')):
         print(f"[FILE  ] {label}={display_path(path)}")

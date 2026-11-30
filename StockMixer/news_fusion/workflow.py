@@ -67,6 +67,7 @@ def run_workflow(config_path=None, project=None):
                         raise FileNotFoundError('Prepared market data is missing: '+str(data_dir))
                     record('preparing_data')
                     prepare_market(project,config,data_dir)
+                print('[WORKFLOW] loading market data for ' + dataset + '...', flush=True)
                 data=MarketData(data_dir,project)
                 if data.axis.dataset!=dataset:
                     raise ValueError('Configured dataset differs from prepared market data.')
@@ -83,6 +84,7 @@ def run_workflow(config_path=None, project=None):
                 baseline=None
                 panel=None
                 if settings['mode']=='fusion':
+                    print('[WORKFLOW] verifying news panel & baseline E0 checkpoint...', flush=True)
                     baseline=resolve(project,settings['baseline_checkpoint'])
                     panel=resolve(project,config['news']['panel'])
                     verified_panel=experiment.load_panel(panel,data,config)
@@ -93,8 +95,10 @@ def run_workflow(config_path=None, project=None):
                     del verified_panel
                 del data
                 record('training')
+                extra_configs={'llm.yaml':source_payloads[str(source_files[1])]} if len(source_files)>1 else None
+                print('[WORKFLOW] starting training loop (loading tensors onto device)...', flush=True)
                 training=experiment.train(project,config,data_dir,output,smoke=settings['smoke'],
-                    baseline=baseline,panel_path=panel)
+                    baseline=baseline,panel_path=panel,extra_configs=extra_configs)
                 state['training_completed']=True
                 state['protocol']=training['protocol']
                 state['best_epoch']=training['best_epoch']

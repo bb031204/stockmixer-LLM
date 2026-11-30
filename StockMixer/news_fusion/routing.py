@@ -221,16 +221,37 @@ def assert_panel_routes(directory,axis,manifest):
         if any(r.get('mapping_source')!='official_release_rule_v1' or r['source_id'] in allowed for r in official):
             raise ValueError('Official market routes must use the official rule and not collide with news routes')
         allowed=dict(allowed,**{r['source_id']:r for r in official})
-    for row in read_records(directory/"provenance.jsonl"):
-        if row.get("channel")=="market" and row.get("source_id") not in allowed:
+    permitted_by_source={}
+    if scoped:
+        from .relations import publication_day
+        from .upstream import market_owners
+        for sid,route in allowed.items():
+            if sid in articles:
+                claims=route.get('scope_claims') or [{'scope':'US_EQUITY'}]
+                day=publication_day(articles[sid])
+                permitted_by_source[sid]={axis.stock_uids[i] for claim in claims for i,_ in
+                                          market_owners(claim['scope'],owners,axis,day)}
+    from .io import CpuProgress
+    prov_rows=read_records(directory/"provenance.jsonl", progress_label="reading routing provenance")
+    progress=CpuProgress("verifying market routes", len(prov_rows), min_total=5000, min_interval=2.0)
+    for idx,row in enumerate(prov_rows,1):
+        if row.get("channel")!="market":
+            if idx%50000==0:
+                progress.update(idx)
+            continue
+        sid=row.get("source_id")
+        if sid not in allowed:
             raise ValueError("Panel contains an unreviewed market article.")
-        if scoped and row.get('channel')=='market':
-            from .relations import publication_day
-            from .upstream import market_owners
-            route=allowed[row['source_id']]
-            claims=route.get('scope_claims') or [{'scope':'US_EQUITY'}]
-            permitted={axis.stock_uids[i] for claim in claims for i,_ in
-                       market_owners(claim['scope'],owners,axis,publication_day(articles[row['source_id']]))}
-            if row.get('stock_uid') not in permitted:
+        if scoped:
+            if sid not in permitted_by_source:
+                route=allowed[sid]
+                claims=route.get('scope_claims') or [{'scope':'US_EQUITY'}]
+                day=publication_day(articles[sid])
+                permitted_by_source[sid]={axis.stock_uids[i] for claim in claims for i,_ in
+                                          market_owners(claim['scope'],owners,axis,day)}
+            if row.get('stock_uid') not in permitted_by_source[sid]:
                 raise ValueError('Market scope propagated outside verified historical exchange membership')
+        if idx%50000==0:
+            progress.update(idx)
+    progress.update(len(prov_rows), force=progress.emitted)
     return review

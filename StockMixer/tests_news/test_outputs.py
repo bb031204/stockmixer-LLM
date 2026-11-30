@@ -68,13 +68,15 @@ class OutputLayoutTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root=Path(temporary)/"output"; archive=fixture(root)
             original={p.name:p.read_bytes() for p in archive.iterdir()}
-            publish_training(archive,root)
+            publish_training(archive,root,extra_configs={"llm.yaml":b"schema_version: stockmixer_llm_config_v1\n"})
             self.assertTrue(all((root/d).is_dir() for d in DIRECTORIES))
-            for name in ("configs/config.yaml","tables/history.csv","tables/metrics.json","figures/loss_curve.png","figures/ic_curve.png","logs/train.log"):
+            for name in ("configs/config.yaml","configs/llm.yaml","tables/history.csv","tables/metrics.json","figures/loss_curve.png","figures/ic_curve.png","logs/train.log"):
                 self.assertTrue((root/name).is_file(),name)
             self.assertEqual((root/"checkpoints/best_model.pt").read_bytes(),original["best_model.pt"])
             self.assertEqual(original,{p.name:p.read_bytes() for p in archive.iterdir()})
-            self.assertEqual(verify_bundle(root)["dataset"],"TEST")
+            bundle=verify_bundle(root)
+            self.assertEqual(bundle["dataset"],"TEST")
+            self.assertIn("configs/llm.yaml",bundle["files"])
 
     def test_rehashed_display_weight_cannot_replace_immutable_checkpoint(self):
         with tempfile.TemporaryDirectory() as temporary:

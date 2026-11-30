@@ -226,7 +226,7 @@ def verify_bundle(root):
 
 
 
-def publish_training(archive,root,data_contract=None,console_log=None):
+def publish_training(archive,root,data_contract=None,console_log=None,extra_configs=None):
     archive,root=Path(archive),Path(root)
     if archive.resolve()!= (root/"_artifact").resolve():
         raise ValueError("A training bundle must contain its own immutable _artifact directory.")
@@ -235,6 +235,11 @@ def publish_training(archive,root,data_contract=None,console_log=None):
     refresh_training(archive,root)
     if data_contract is not None:
         write_json(root/"configs/data_contract.json",data_contract)
+    for name,payload in (extra_configs or {}).items():
+        target=(root/"configs"/name).resolve()
+        if target.parent!=(root/"configs").resolve():
+            raise ValueError("Invalid extra config filename: "+str(name))
+        target.write_bytes(payload)
     if console_log is not None:
         copy_atomic(console_log,root/"logs/train.log")
     elif not (root/"logs/train.log").exists():

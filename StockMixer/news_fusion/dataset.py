@@ -1,19 +1,23 @@
 """Read precomputed panels at the input-window decision date, not the future target."""
 import json
+import sys
+import time
 from pathlib import Path
 from numbers import Integral
 import numpy as np
-from .io import SCHEMA, digest, verify_files
+from .io import SCHEMA, CpuProgress, digest, format_cpu_duration, verify_files
 from .time_axis import Axis
+from .validation import MAX_NEWS_DIM
 
 class NewsPanel:
     def __init__(self,directory,verify_hashes=True):
+        started=time.monotonic()
         directory=Path(directory)
         self.directory=directory.resolve()
         self.manifest=json.loads((directory/"manifest.json").read_text(encoding="utf-8"))
         m=self.manifest
         width=m.get('feature_dim')
-        if m.get("schema_version")!=SCHEMA or m.get("kind")!="daily_news_panel" or type(width) is not int or not 8<=width<=776:
+        if m.get("schema_version")!=SCHEMA or m.get("kind")!="daily_news_panel" or type(width) is not int or not 8<=width<=MAX_NEWS_DIM:
             raise ValueError("Unsupported panel schema.")
         if 'feature_names' in m and len(m['feature_names'])!=width:
             raise ValueError('News feature names/dimension mismatch')
@@ -37,6 +41,9 @@ class NewsPanel:
         if m.get("market_layout","shared_date") not in ("shared_date","stock_date"):
             raise ValueError("Unknown market panel layout")
         self.features,self.masks={},{}
+        total_slices=sum(t if c=="market" and m.get("market_layout","shared_date")=="shared_date" else n for c in ("company","industry","market"))
+        arr_progress=CpuProgress(f"validating {self.axis.dataset} panel tensors", total_slices, min_total=500, min_interval=2.0)
+        done_slices=0
         for channel in ("company","industry","market"):
             features=np.load(directory/(channel+"_news_daily.npy"),mmap_mode="r",allow_pickle=False)
             mask=np.load(directory/(channel+"_news_mask.npy"),mmap_mode="r",allow_pickle=False)
@@ -50,7 +57,14 @@ class NewsPanel:
                     raise ValueError("Invalid finite values/mask: "+channel)
                 if np.any(part[np.asarray(valid)==0]!=0):
                     raise ValueError("Missing-news features must be exactly zero: "+channel)
+                done_slices+=1
+                if done_slices%200==0:
+                    arr_progress.update(done_slices)
             self.features[channel],self.masks[channel]=features,mask
+        arr_progress.update(total_slices, force=arr_progress.emitted)
+        elapsed=time.monotonic()-started
+        if elapsed>=2.0:
+            print(f"[CPU] NewsPanel({self.axis.dataset}, dim={width}) loaded in {format_cpu_duration(elapsed)}", file=sys.stderr, flush=True)
 
     def assert_market_routing(self):
         from .routing import assert_panel_routes

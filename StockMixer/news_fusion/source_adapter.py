@@ -9,7 +9,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 from .inputs import normalize_article
-from .io import digest, digest_file, file_manifest, new_artifact, now, read_records, verify_files, write_json, write_records
+from .io import CpuProgress, digest, digest_file, file_manifest, new_artifact, now, read_records, verify_files, write_json, write_records
 from .time_axis import Axis
 
 ADAPTER_SCHEMA = "stockmixer_source_adapter_v1"
@@ -82,9 +82,13 @@ class Snapshot:
         if old - new or (new - old and not self.allow_append_only):
             raise ValueError("Source directory membership changed; retry a stable snapshot.")
         self.new_files = sorted(new - old)
-        for relative, expected in self.hashes.items():
+        check=CpuProgress('适配后核验来源文件',len(self.hashes),min_total=1,min_interval=2.0)
+        print('[CHECK] 适配后再次校验%d个来源文件，防止读取期间数据变化。' % len(self.hashes),flush=True)
+        for index,(relative, expected) in enumerate(self.hashes.items(),1):
             if digest_file(contained(self.root, relative)) != expected:
                 raise ValueError("Source content changed; incomplete snapshot will not be published.")
+            check.update(index)
+        check.update(len(self.hashes),force=True)
 
     def archive_originals(self):
         if self.originals is not None:
@@ -375,9 +379,14 @@ def validate_adapted(directory, source_root=None):
     verify_files(directory, manifest)
     source = Path(source_root or manifest["source_root"]).resolve()
     snapshot = json.loads((directory / "source_snapshot.json").read_text(encoding="utf-8"))
-    for relative, expected in snapshot["files"].items():
+    print('[CHECK] 复核已导入快照的%d个来源文件。' % len(snapshot['files']),flush=True)
+    check=CpuProgress('复核已导入新闻来源',len(snapshot['files']),min_total=1,min_interval=2.0)
+    for index,(relative, expected) in enumerate(snapshot["files"].items(),1):
         if digest_file(contained(source, relative)) != expected:
             raise ValueError("Source has changed since adaptation: " + relative)
+        check.update(index)
+    check.update(len(snapshot['files']),force=True)
+    print('[CHECK] 来源哈希通过；核验目录成员和文章身份。',flush=True)
     reader = Snapshot(source, snapshot["markets"])
     old = {p for files in snapshot["market_files"].values() for p in files}
     current = {p for files in reader.membership.values() for p in files}

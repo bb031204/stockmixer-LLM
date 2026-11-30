@@ -1,0 +1,7 @@
+[NC] reference finished: {  "status": "completed",  "finished_at": "2026-11-28T18:45:14.858200+00:00"}
+[NC] 2026-11-28 12:47:24 start sentperm
+[NC] 2026-11-28 12:58:29 end sentperm exit=0
+[NC] 2026-11-28 12:58:29 start stockperm
+[NC] 2026-11-28 13:09:29 end stockperm exit=0
+[NC] 2026-11-28 13:09:29 start dateshift31
+[NC] 2026-11-28 13:20:28 end dateshift31 exit=0

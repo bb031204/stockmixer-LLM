@@ -1,0 +1,175 @@
+# 负对照 dateshift31：除 panels.NASDAQ / baseline_checkpoint 外与 configs/llm.yaml（sha256 6bac9222…，参考运行 20261129_015506）逐字相同。
+# LLM市场信息的离线处理、特征面板及融合配置。
+schema_version: stockmixer_llm_config_v1
+news_root: ../data_llm  # 原始US/GLOBAL只读；不在训练循环内运行Qwen或FinBERT。
+adapted_snapshot: outputs/artifacts/news/adapted/20261125_174403_US_GLOBAL_retraced
+baseline_checkpoint: outputs/20261116_132645_NASDAQ_E0/checkpoints/best_model.pt  # 负对照：固定为参考运行所用 E0
+
+panels:
+  NASDAQ: outputs/artifacts/news/negative_controls/20261129_024425_NASDAQ_date_shifted  # 负对照派生面板（scripts/27）
+  NYSE: null
+  SP500: null
+market_routes:
+  NASDAQ: null
+  NYSE: null
+  SP500: null
+
+review:  # 本地Qwen离线审核；FinBERT仅用于情绪和向量，不承担审核。
+  provider: ollama
+  endpoint: http://127.0.0.1:11434
+  model: qwen3:8b
+  expected_model_digest: 500a1f067a9f782620b40bee6f7b0c89e17ae61f686b92c24933e4ca4b2b8b41
+  temperature: 0.0
+  seed: 1234
+  think: false
+  num_ctx: 8192
+  num_predict: 1024
+  timeout_seconds: 120
+  max_attempts: 2
+  min_confidence: 0.75  # 模型自评阈值，未经校准；不是正确率保证。
+  max_input_chars: 20000
+  checkpoint_every: 25
+  max_consecutive_failures: 3
+  cache_dir: outputs/artifacts/news/review_cache
+
+finbert:
+  model_id: ProsusAI/finbert
+  model_dir: C:/Users/marti/anaconda3/envs/stockmixer/models/ProsusAI-finbert/0bc2ac10dda6929bcb1f77ccc43c7ec5c424f031  # 本地模型目录；先离线编码，训练不加载该模型。
+  local_files_only: true
+  max_length: 512
+  batch_size: 16
+  pooling: cls_last_hidden
+  supported_languages: [en]
+  device: cpu
+  output_format: jsonl
+
+panel:
+  use_embedding: false  # false=仅输出8维（情绪3+统计5）；true=projection_components+8维（缓存与M5去重仍保留768维）。
+  decision_lookback: 16
+  relation_time_basis: event_date  # 按纽约发布日期核验历史身份；新闻影响延续不扩大主数据有效期。
+  mode: retrospective  # 不冒充历史observed PIT；保留真实可用时间。
+  projection_components: 16  # use_embedding=true时生效（1..768）；false时有效投影维度自动为0。
+  projection: pca
+  projection_seed: 1234
+  lookback_sessions: 5
+  decay_tau_sessions: 3.0
+  simulated_latency_seconds: 300
+
+fusion:
+  enabled_channels: [company]  # 启用已编码的 EDGAR 8-K 公司通道（8维情绪+统计）。
+  news_dim: auto  # auto对齐有效特征维度（use_embedding=false为8，true为projection_components+8）；原行情主干40维不变。
+  hidden_dim: 8  # 稀疏文章先使用较小的新增分支；不改变StockMixer主干。
+  dropout: 0.1
+  freeze_backbone: true
+  market_interaction: backbone_state_demeaned  # none=旧版广播；backbone_state=交互+平移；backbone_state_demeaned=切除全市场常数平移并截面去均值，只学相对强弱。
+  company_interaction: backbone_state  # none=仅新闻特征；backbone_state=接入冻结主干40维个股量价表征（保留head+零初始化交互项）。
+  gate_bias_init: 0.0  # 门控偏置初值（旧版-2.0冷启动慢）；输出头仍零初始化，初始仍严格等于E0。
+  gate_use_base_return: true  # 经三方消融确认：在alpha=1.0+pairwise_hinge下保留base_return门控条件效果最优（仅alpha过大时才有害）。
+
+training:
+  epochs: 30  # 仅新增分支；原始E0仍为100轮、lr=0.001、alpha=0.1。
+  learning_rate: 0.0005  # 融合分支步长；按验证loss选模，不按测试结果调整。
+  weight_decay: 0.001  # >0时使用AdamW解耦权重衰减，抑制稀疏新闻分支过拟合。
+  alpha: 1.0  # 仅覆盖融合阶段排序损失权重（E0仍保持stockmixer.yaml的0.1）。
+  active_news_loss: true  # 仅在有效新闻覆盖股票及涉及它们的排序对上归一化训练损失，避免稀疏通道被1/N稀释。
+  ranking_loss: pairwise_hinge  # 经三方消融确认：pairwise_hinge(alpha=1.0)验证选模最平滑且IC/RIC/P@10/SR5全面最优；ic为尺度不变备选。
+
+# 原主干/alpha/学习率/窗口保持；本轮E0与融合采用original复现，存在验证标签重叠（original仅允许retrospective）。
+pipeline:
+  auto_import_retrace: true  # main.py先核验全量完成再自动导入/激活；false时先手动运行18_import_news.py。
+  launch_state: outputs/artifacts/news/launch_state.json
+  baseline_checkpoints: {NASDAQ: outputs/20261116_132645_NASDAQ_E0/checkpoints/best_model.pt, NYSE: null, SP500: null}
+  sample_review: outputs/artifacts/news/acceptance/20261119_234000_US_GLOBAL_metadata_review_rebinding  # 22篇助手抽检，只限制已绑定错误传播。
+  retrace_artifact: D:/financial_data_project2/data_enriched/ready_exports/20261125_173222_US_GLOBAL_collector_ready_v1
+  industry_membership_mode: reference_retrospective  # 探索性无日期参考表；严格历史模式改为verified_historical。
+  industry_excluded_sources: [1b02e559d81c568ffa4b6ff8, 62f0ea7d749999a245b9525b, 777b97f602ed63a72ee4f488]
+  industry_batch_artifact: null
+  industry_batch_base_snapshot: null
+  industry_batch_legacy_snapshot: null
+  industry_batch_snapshot_output: null
+  allow_automated_industry_scope: true  # 仅可重放的摘要证据规则审核，仍须匹配历史股票成员。
+  python: C:/Users/marti/anaconda3/envs/stockmixer/python.exe
+  model_directory: C:/Users/marti/anaconda3/envs/stockmixer/models/ProsusAI-finbert/0bc2ac10dda6929bcb1f77ccc43c7ec5c424f031
+  model_revision: 0bc2ac10dda6929bcb1f77ccc43c7ec5c424f031
+  datasets: [NASDAQ]
+  state: outputs/artifacts/news/launches/20261125_174403_NASDAQ_launch/preparation_state.json
+  semantic_review: null
+  data_protocol: original  # 原始复现（含验证标签重叠）；切换strict须重建同协议E0。
+  allow_partial_routes: true
+  review_limit: null  # 正式实验必须null。
+  encoding_limit: null
+  cache: outputs/artifacts/news/cache
+  finbert_threads: 4
+  minimum_training_cells: 1
+  security_master: outputs/artifacts/news/historical_master/20261117_162900_NASDAQ_NYSE_SP500_SEC_SIC_v5/security_master.jsonl
+  industry_memberships: outputs/artifacts/news/historical_master/20261117_162900_NASDAQ_NYSE_SP500_SEC_SIC_v5/industry_memberships.jsonl
+  industry_aliases: outputs/artifacts/news/historical_master/20261117_162900_NASDAQ_NYSE_SP500_SEC_SIC_v5/industry_aliases.jsonl
+  review_artifacts:
+    NASDAQ: null
+    NYSE: null
+    SP500: null
+  features: null
+  analysis_source: upstream_only  # 复用上游结构化分析，下游不再调用Qwen。
+  upstream_source_root: D:/financial_data_project2
+  infer_industries: false
+  industry_scope_review: null
+  require_industry_scope_review: true
+  industry_inference_artifact: outputs/artifacts/news/pipelines/20261117_105453_NASDAQ_NYSE_SP500_preparation/industry_inference
+  industry_keep_alive: 10m
+  industry_min_confidence: 0.75
+  industry_max_impacts: 3
+  industry_cache: outputs/artifacts/news/industry_cache
+
+# SEC-SIC 仅含有官方证据的离散日期观察，不代表全股票池连续历史分类。
+historical_master:
+  cache: outputs/artifacts/news/sec_evidence_cache
+  output: outputs/artifacts/news/historical_master/20261117_162900_NASDAQ_NYSE_SP500_SEC_SIC_v5
+  offline_only: true
+  request_interval_seconds: 0.6
+  timeout_seconds: 35
+  maximum_document_bytes: 15000000
+  maximum_filings_per_issuer: null
+  maximum_documents_per_filing: 2
+  user_agent: StockMixer-LLM historical evidence research
+  issuers:
+    - {cik: '1000045', ticker: NICK, exchange: NASDAQ, names: ['Nicholas Financial, Inc.']}
+    - {cik: '1000753', ticker: NSP, exchange: NYSE, names: ['Insperity, Inc.']}
+    - {cik: '1000697', ticker: WAT, exchange: NYSE, names: ['Waters Corporation']}
+    - {cik: '1025835', ticker: EFSC, exchange: NASDAQ, names: ['Enterprise Financial Services Corp']}
+    - {cik: '1102266', ticker: CSFL, exchange: NASDAQ, names: ['CenterState Banks, Inc']}
+    - {cik: '1127371', ticker: CVCY, exchange: NASDAQ, names: ['Central Valley Community Bancorp (Company)']}
+    - {cik: '1130144', ticker: BSRR, exchange: NASDAQ, names: ['Sierra Bancorp']}
+    - {cik: '1403475', ticker: BMRC, exchange: NASDAQ, names: ['Bank of Marin Bancorp']}
+    - {cik: '705432', ticker: SBSI, exchange: NASDAQ, names: ['Southside Bancshares, Inc']}
+    - {cik: '709337', ticker: FMNB, exchange: NASDAQ, names: ['Farmers National Banc Corp']}
+    - {cik: '802681', ticker: BMTC, exchange: NASDAQ, names: ['Bryn Mawr Bank Corporation']}
+    - {cik: '927628', ticker: COF, exchange: NYSE, names: ['Capital One Financial Corporation']}
+
+industry_dictionary:  # 无日期参考表仅作探索对照，不作为历史已核验成员。
+  directory: news_assets/industry_dictionary_20261121_expanded_v3
+  reference_archive: D:/finance/model/StockMixer/Temporal_Relational_Stock_Ranking-master/data/relation.tar.gz
+  output: outputs/artifacts/news/industry_mapping/20261121_NASDAQ_NYSE_SP500_reference_v7
+
+# 市场通道专项（见 docs/MARKET_CHANNEL.md）。本轮NASDAQ探索允许摘要证据，门槛为试运行下限。
+market_channel:
+  news_routes: true
+  evidence_basis: [source_text, title_only, unverified_summary]
+  official_events: null
+  event_dedup: {window_sessions: 1, cosine_threshold: 0.92}
+  gates:
+    min_events: {train: 15, valid: 5, test: 3}
+    min_active_days: {train: 30, valid: 10, test: 10}
+    max_event_type_share: null
+  evaluation: null
+
+# 8-K 索引页 SEC-SIC 历史成员关系（bracketed_interpolation 仅 retrospective；pit_locf 可用于 observed_pit；point_only 仅当日）。
+edgar_8k_sic:
+  artifact: null
+  source_filings: D:/financial_data_project2/data_enriched/edgar_8k/NASDAQ_2013_2017/filings_8k.jsonl
+  policy: bracketed_interpolation
+  max_gap_days: 400
+
+# 8-K 公司通道直接输入（无LLM推理/股票代码猜测，按CIK绑定股票池，仅retrospective使用）。
+edgar_8k_company:
+  company_features: outputs/artifacts/news/edgar_8k_company/20261126_125441_NASDAQ_features
+  source_filings: D:/financial_data_project2/data_enriched/edgar_8k/NASDAQ_2013_2017/filings_8k.jsonl
