@@ -5,17 +5,84 @@ import json
 import os
 import re
 import sys
+import time
+import threading
 import uuid
-from contextlib import redirect_stdout, redirect_stderr
+from contextlib import contextmanager, redirect_stdout, redirect_stderr
 from pathlib import Path
 
 from .configuration import boolean, load_llm_config, read_yaml
-from .io import digest_file, now, write_json
+from .io import CpuProgress, format_cpu_duration, digest_file, now, write_json
 from .outputs import Tee, destination
 from .pipeline import Pipeline, STEPS, state_lock, validate_news_protocol
 
 PREPARATION_STEPS = STEPS[:STEPS.index('train')]
 ENTRY_STEPS = ('all', 'import', 'prepare', 'train', 'check', 'status')
+
+
+class _ActivityProxy:
+    """Observe stdout/stderr activity without interfering with Tee/TTY behavior."""
+    def __init__(self, wrapped, on_write):
+        self._wrapped = wrapped
+        self._on_write = on_write
+
+    def write(self, text):
+        if text:
+            self._on_write(text)
+        return self._wrapped.write(text)
+
+    def flush(self):
+        return self._wrapped.flush()
+
+    def isatty(self):
+        return bool(getattr(self._wrapped, 'isatty', lambda: False)())
+
+    def __getattr__(self, name):
+        return getattr(self._wrapped, name)
+
+
+@contextmanager
+def stage_heartbeat(label, interval=10.0):
+    # Report waiting only when silent, and stop automatically once training loop output starts.
+    stop=threading.Event()
+    started=time.monotonic()
+    stream=sys.stdout
+    err_stream=sys.stderr
+    state={'last_activity': started}
+    lock=threading.Lock()
+
+    def on_write(text):
+        with lock:
+            state['last_activity']=time.monotonic()
+        if label=='train' and ('[WORKFLOW] starting training loop' in text or 'StockMixer Training' in text):
+            stop.set()
+
+    def emit():
+        while not stop.is_set():
+            with lock:
+                idle=time.monotonic()-state['last_activity']
+            remaining=interval-idle
+            if remaining>0:
+                if stop.wait(remaining):
+                    break
+                continue
+            if stop.is_set():
+                break
+            print('[WAIT] %s | 等待阶段返回，已用%s；剩余时间暂无法估算。' %
+                  (label,format_cpu_duration(time.monotonic()-started)),file=stream,flush=True)
+            if stop.wait(interval):
+                break
+
+    sys.stdout=_ActivityProxy(stream,on_write)
+    sys.stderr=_ActivityProxy(err_stream,on_write)
+    worker=threading.Thread(target=emit,name='preparation-heartbeat',daemon=True)
+    worker.start()
+    try:yield
+    finally:
+        stop.set()
+        worker.join(timeout=1)
+        sys.stdout=stream
+        sys.stderr=err_stream
 
 
 def resolve(project, value):
@@ -46,7 +113,10 @@ def completed_retrace(batch):
     files = manifest.get('files')
     if not isinstance(files, dict) or not files:
         raise ValueError('Retrace manifest must list accepted files')
-    for name, expected in files.items():
+    print('[CHECK] 上游快照：逐个校验%d个文件的哈希，尚未开始FinBERT或训练。' % len(files), flush=True)
+    started=time.monotonic()
+    file_progress=CpuProgress('上游新闻文件校验',len(files),min_total=1,min_interval=2.0)
+    for index,(name, expected) in enumerate(files.items(),1):
         source = (batch / name).resolve()
         try:
             source.relative_to(batch)
@@ -54,8 +124,11 @@ def completed_retrace(batch):
             raise ValueError('Retrace manifest path escaped its batch') from None
         if not source.is_file() or digest_file(source) != expected:
             raise ValueError('Retrace accepted file changed: ' + name)
+        file_progress.update(index)
+    file_progress.update(len(files),force=True)
     if digest_file(path) != before:
         raise ValueError('Retrace manifest changed during verification; retry after publication finishes')
+    print('[CHECK] 上游快照校验完成：%d/%d，耗时%s。' % (len(files),len(files),format_cpu_duration(time.monotonic()-started)),flush=True)
     return {'batch': str(batch), 'manifest_sha256': before, 'progress': progress,
             'acceptance_sha256': digest_file(batch / 'acceptance.json'),
             'verified_files': len(files), 'partial': False}
@@ -65,7 +138,7 @@ def activate_snapshot(project, llm_path, snapshot, pipeline_state, backup):
     """Preserve public comments; invalidate only products bound to the previous snapshot."""
     project, llm_path = Path(project).resolve(), Path(llm_path).resolve()
     original = llm_path.read_bytes()
-    text = original.decode('utf-8-sig')
+    text = original.decode('utf-8-sig').replace('\r\n', '\n').replace('\r', '\n')
     expected = load_llm_config(llm_path)
     changed = copy.deepcopy(expected)
     changed['adapted_snapshot'] = Path(snapshot).relative_to(project).as_posix()
@@ -183,6 +256,7 @@ class Launcher:
             snapshot = Path(previous['snapshot'])
             if digest_file(snapshot / 'manifest.json') != previous['snapshot_manifest_sha256']:
                 raise ValueError('Imported snapshot manifest changed; preserve it and import a new version')
+            print('[IMPORT] 复用已导入快照；开始复核派生文件及其来源哈希。',flush=True)
             validate_adapted(snapshot)
             print('[IMPORT] verified existing full retrace snapshot: ' + str(snapshot), flush=True)
         else:
@@ -220,6 +294,9 @@ class Launcher:
         self.load_news()
         if step == 'status':
             return self.status()
+        print('[ENTRY] step=%s new=%s datasets=%s channels=%s' %
+              (step,fresh,','.join(self.config['pipeline']['datasets']),','.join(self.config['fusion']['enabled_channels'])),flush=True)
+        print('[CHECK] 正在核验上游批次完成状态与全量文件清单：'+str(self.source()),flush=True)
         source = completed_retrace(self.source())
         if step == 'check':
             from .configuration import compile_config
@@ -250,10 +327,32 @@ class Launcher:
                             with state_lock(destination(self.project, self.config['pipeline']['state'])):
                                 pipeline = Pipeline(self.project, self.base_path, fresh)
                                 names = STEPS if step == 'all' else PREPARATION_STEPS if step == 'prepare' else (step,)
-                                for name in names:
+                                descriptions={
+                                    'setup':'检查FinBERT环境与模型',
+                                    'review':'复用上游证据并审核通道路由',
+                                    'publish':'发布已审核市场路由',
+                                    'encode':'加载兼容编码缓存；对缺失文章运行FinBERT',
+                                    'industry_mapping':'核验行业字典与股票对应关系',
+                                    'relations':'构建公司、行业及市场关联',
+                                    'schedule':'生成交易日决策时间表',
+                                    'panels':'生成三通道特征面板',
+                                    'validate':'验收有效输入、覆盖率与时间对齐',
+                                    'baseline':'核验复用E0或按配置训练E0',
+                                    'prepare':'最终核验准备产物',
+                                    'train':'训练融合分支并测试、预测'}
+                                for index,name in enumerate(names,1):
                                     self.record['phase'] = name
                                     self.save()
-                                    pipeline.run(name)
+                                    started=time.monotonic()
+                                    print('[STAGE %d/%d] %s | %s | 开始' % (index,len(names),name,descriptions[name]),flush=True)
+                                    try:
+                                        with stage_heartbeat(name):pipeline.run(name)
+                                    except BaseException:
+                                        print('[STAGE %d/%d] %s | 失败或中断 | 已用%s' %
+                                              (index,len(names),name,format_cpu_duration(time.monotonic()-started)),flush=True)
+                                        raise
+                                    print('[STAGE %d/%d] %s | 完成 | 耗时%s' %
+                                          (index,len(names),name,format_cpu_duration(time.monotonic()-started)),flush=True)
                                 self.record['artifacts'] = pipeline.state['artifacts']
                                 self.record['preparation_root'] = str(pipeline.root)
                                 self.record['readiness'] = pipeline.state.get('readiness')

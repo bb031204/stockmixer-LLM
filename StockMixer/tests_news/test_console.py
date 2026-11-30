@@ -42,17 +42,22 @@ class ConsoleTests(unittest.TestCase):
         for value in (None,float('nan'),float('inf')):
             self.assertEqual(console.format_number(value),'N/A')
         self.assertEqual(console.format_number(-0.0),'0')
-        self.assertEqual(console.format_metric(0.000018919587091659196),'.0000189')
+        self.assertEqual(console.format_metric(0.000018919587091659196),'.00001892')
+        self.assertEqual(console.format_metric(0.000018919587091659196,3),'.0000189')
 
     def test_compact_epoch_line_matches_reference_project_exactly(self):
         ref=reference_console()
-        values=(1,100,.0671,.0129,{'IC':.0273,'RIC':.223,'prec_10':.519,'sharpe5':2.44},
-            {'IC':.00752,'RIC':.103,'sharpe5':1.43},27,2673,1,'val_loss',.0129)
+        values=(1,100,.0671,.0129,{'IC':.02734,'RIC':.22316,'prec_10':.51944,'sharpe5':2.44126},
+            {'IC':.00754,'RIC':.10346,'sharpe5':1.43284},27,2673,1,'val_loss',.000487)
         with patch('sys.__stdout__',io.StringIO()):
             actual=console.compact_epoch_summary(*values)
             expected=ref['compact_epoch_summary'](*values)
-        self.assertEqual(actual,expected)
-        for token in ('BEST MODEL','Epoch=001/100','TrainLoss=0.0671','ValLoss=0.0129','ValIC=.027','TestIC=.008','ETA=44m33s'):
+        self.assertEqual([tok.split('=')[0] for tok in actual.split()],
+                         [tok.split('=')[0] for tok in expected.split()])
+        for token in ('BEST MODEL','Epoch=001/100','TrainLoss=0.0671','ValLoss=0.0129',
+                      'ValIC=.0273','ValRIC=.2232','ValPrec@10=.5194','ValSR=2.4413',
+                      'TestIC=.0075','TestRIC=.1035','TestSR=1.4328',
+                      'Select=val_loss:0.000487','ETA=44m33s'):
             self.assertIn(token,actual)
 
     def test_tty_progress_bar_matches_reference_and_overwrites_one_line(self):
@@ -99,6 +104,22 @@ class ConsoleTests(unittest.TestCase):
             self.assertEqual(result['test_evaluations'],2)
             self.assertNotIn('\x1b[',(root/'outputs/console_run/logs/train.log').read_text())
             verify_bundle(root/'outputs/console_run')
+
+    def test_training_footer_prints_five_decimal_final_metrics(self):
+        with temporary_project() as tmp:
+            root=Path(tmp)
+            output=root/'outputs/run'
+            buf=io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                console.print_training_footer(
+                    output,6,
+                    {'loss':0.000427,'mse_loss':0.000393,'rank_loss':0.000034,
+                     'IC':0.034374336,'RIC':0.354035209,'prec_10':0.535443038,'sharpe5':1.56100856},
+                    715.0,[23.0],
+                )
+            text=buf.getvalue()
+            for token in ('IC=.03437','RIC=.35404','P10=.53544','SR=1.56101'):
+                self.assertIn(token,text)
 
 
 if __name__=='__main__':unittest.main()

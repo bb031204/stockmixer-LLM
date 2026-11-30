@@ -2,7 +2,7 @@
 from collections import defaultdict
 from pathlib import Path
 import numpy as np
-from .io import digest,digest_file,read_records
+from .io import CpuProgress,digest,digest_file,read_records
 from .market_quality import gate_blockers
 
 
@@ -39,7 +39,8 @@ def summarize_final(axis,masks,ledger,valid,config):
                 'covered_stocks_after_price_filter':int(use.any(axis=1).sum()),
                 'articles':0,'unique_texts':0,'events':0 if ch=='market' else None}
             eligible[(ch,split)]={'articles':set(),'texts':set(),'events':set(),'types':{}}
-    for row in ledger:
+    sum_progress=CpuProgress(f"summarizing {axis.dataset} coverage", len(ledger), min_total=5000, min_interval=2.0)
+    for idx,row in enumerate(ledger,1):
         ch=row['channel'];d=row['decision_idx']
         if ch not in coverage or type(d) is not int or not 0<=d<t:raise ValueError('Invalid provenance cell')
         stock=row.get('stock_uid');mask=seen_masks[ch]
@@ -50,7 +51,9 @@ def summarize_final(axis,masks,ledger,valid,config):
         else:
             if stock not in uid or mask.ndim!=2 or not mask[uid[stock],d]:raise ValueError('Ledger stock/mask mismatch')
             usable=bool(valid[uid[stock],d])
-        if not usable:continue
+        if not usable:
+            if idx%50000==0:sum_progress.update(idx)
+            continue
         for split,(start,end) in bounds.items():
             if not start<=d<end:continue
             x=eligible[(ch,split)];x['articles'].add(row['source_id'])
@@ -59,6 +62,8 @@ def summarize_final(axis,masks,ledger,valid,config):
                 event=row.get('market_event_id')
                 if not event:raise ValueError('Final market acceptance requires explicit independent event IDs')
                 x['events'].add(event);x['types'].setdefault(event,row.get('event_type') or 'unknown')
+        if idx%50000==0:sum_progress.update(idx)
+    sum_progress.update(len(ledger), force=sum_progress.emitted)
     for (ch,split),values in eligible.items():
         stats=coverage[ch][split];stats.update(articles=len(values['articles']),unique_texts=len(values['texts']))
         if ch=='market':stats['events']=len(values['events'])
@@ -94,9 +99,19 @@ def audit_panel(panel,data,config,feature_dir):
         records,ov,_,_=load_encoded(config['market_channel']['official_events'],data.axis.dataset)
         offset=len(vectors);byid.update({a['source_id']:dict(a,embedding_row=a['embedding_row']+offset) for a in records})
         vectors=np.concatenate([np.asarray(vectors),np.asarray(ov)])
-    rows=read_records(panel.directory/'provenance.jsonl');market_entries={}
+    if (config.get('edgar_8k_company') or {}).get('company_features'):
+        from .edgar_8k_company import load_encoded as load_edgar_company
+        comp_path=Path(config['edgar_8k_company']['company_features'])
+        if not comp_path.is_absolute():
+            comp_path=(Path(__file__).resolve().parents[1]/comp_path).resolve()
+        records,cv,_,_=load_edgar_company(comp_path,data.axis)
+        offset=len(vectors);byid.update({a['source_id']:dict(a,embedding_row=a['embedding_row']+offset) for a in records})
+        vectors=np.concatenate([np.asarray(vectors),np.asarray(cv)])
+    rows=read_records(panel.directory/'provenance.jsonl', progress_label=f'reading {data.axis.dataset} audit provenance');market_entries={}
+    print(f'[AUDIT] checking {len(rows)} provenance records & event clustering for {data.axis.dataset}...', flush=True)
     locations={ch:set() for ch in ('company','industry','market')};weights=defaultdict(float);texts=defaultdict(set)
-    for row in rows:
+    audit_progress=CpuProgress(f'auditing {data.axis.dataset} provenance', len(rows), min_total=5000, min_interval=2.0)
+    for idx,row in enumerate(rows,1):
         a=byid.get(row['source_id'])
         if a is None or a.get('finbert_status')!='success':raise ValueError('Panel uses a missing or failed FinBERT article')
         row.update(input_text_hash=a['input_text_hash'],event_type=a.get('event_type'))
@@ -107,9 +122,11 @@ def audit_panel(panel,data,config,feature_dir):
         if not isinstance(weight,(int,float)) or not np.isfinite(weight) or weight<=0:raise ValueError('Invalid provenance weight')
         weights[key]+=weight
         if row['channel']=='market':
-            from .time_axis import Schedule
             # Publication-session assignment must match the builder, including date-only conservative delay.
             market_entries.setdefault(a['source_id'],a)
+        if idx%50000==0:
+            audit_progress.update(idx)
+    audit_progress.update(len(rows), force=audit_progress.emitted)
     if any(abs(w-1)>1e-5 for w in weights.values()):raise ValueError('Panel cell article weights do not sum to one')
     if any(len(locations[ch])!=int(np.asarray(panel.masks[ch]).sum()) for ch in locations):
         raise ValueError('Panel active masks and provenance cell counts differ')
@@ -137,10 +154,12 @@ def audit_panel(panel,data,config,feature_dir):
     # Refit on exactly the original nominal-training article set; verify the stored PCA, not only its metadata.
     start=config['panel']['decision_lookback']-1;end=panel.axis.train_end-1
     eligible=sorted({byid[r['source_id']]['embedding_row'] for r in rows if start<=r['decision_idx']<end})
+    from .configuration import effective_projection_components
     from .panel import compress
-    mean,matrix,info=compress(vectors,eligible,config['panel']['projection_components'],config['panel']['projection'],config['panel']['projection_seed'])
+    eff_components=effective_projection_components(config['panel'])
+    mean,matrix,info=compress(vectors,eligible,eff_components,config['panel']['projection'],config['panel']['projection_seed'])
     saved=np.load(panel.directory/'embedding_transform.npz',allow_pickle=False)
-    if not np.allclose(saved['mean'],mean,atol=1e-5,rtol=1e-4) or not np.allclose(saved['components'],matrix,atol=1e-5,rtol=1e-4):
+    if saved['components'].shape!=matrix.shape or not np.allclose(saved['mean'],mean,atol=1e-5,rtol=1e-4) or not np.allclose(saved['components'],matrix,atol=1e-5,rtol=1e-4):
         raise ValueError('Stored projection differs from independent training-only fit')
     if panel.manifest['transform'].get('eligible_training_articles')!=len(eligible):raise ValueError('PCA article count mismatch')
     expected_hash=digest(sorted(a['source_id'] for a in byid.values() if a.get('embedding_row') in eligible))

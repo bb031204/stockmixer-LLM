@@ -83,7 +83,7 @@ AUDITED_NEWS_PIPELINE_BASELINE={'protocol.py': '9d162f0f6bcd8b7f45c7867e9c2420d8
 
 def code_hashes():
     return {name: digest_file(PROJECT / "news_fusion" / name) for name in
-            ("protocol.py", "experiment.py", "fusion.py", "dataset.py", "time_axis.py", "panel.py", "io.py", "validation.py", "outputs.py", "workflow.py", "original_evaluator.py", "configuration.py", "original.py", "console.py", "routing.py", "relations.py", "semantic_review.py", "master_data.py", "industry_review.py", "industry_scope_review.py", "upstream.py", "industry_dictionary.py")}
+            ("protocol.py", "experiment.py", "fusion.py", "dataset.py", "time_axis.py", "panel.py", "io.py", "validation.py", "outputs.py", "workflow.py", "original_evaluator.py", "configuration.py", "original.py", "console.py", "routing.py", "relations.py", "semantic_review.py", "master_data.py", "edgar_8k_sic.py", "industry_review.py", "industry_scope_review.py", "upstream.py", "industry_dictionary.py", "news_subset.py")}
 
 
 def choose_device(requested):
@@ -167,27 +167,117 @@ def tensor(array, device):
     return torch.as_tensor(np.array(array, copy=True), dtype=torch.float32, device=device)
 
 
-def batch_forward(model, data, target, device, panel=None):
+def _batch_has_active_news(panel, data, target, enabled_channels):
+    """True iff at least one enabled channel has active news on a price-valid stock."""
+    decision = panel.decision(int(target) - 1)
+    _, _, _, raw_mask = data.window(int(target))
+    price_valid = raw_mask[:, 0] > 0
+    if not np.any(price_valid):
+        return False
+    for channel in enabled_channels:
+        channel_mask = decision[channel + "_mask"]
+        if channel_mask.shape[0] == 1:
+            if bool(channel_mask[0, 0] > 0):
+                return True
+        elif bool(np.any((channel_mask[:, 0] > 0) & price_valid)):
+            return True
+    return False
+
+
+def _cross_sectional_ic_loss(return_ratio, ground_truth, valid):
+    """Scale-invariant cross-sectional Pearson IC loss in [return^2] units: var(y) * (1 - IC).
+    Strictly invariant to positive rescaling and constant shifts of return_ratio."""
+    keep = valid[:, 0]
+    if int(keep.sum().item()) < 2:
+        return return_ratio.sum() * 0.0
+    r_v = return_ratio[keep, 0]
+    y_v = ground_truth[keep, 0]
+    rc = r_v - r_v.mean()
+    yc = y_v - y_v.mean()
+    r_sq = (rc * rc).sum()
+    y_sq = (yc * yc).sum()
+    if float(r_sq.item()) <= 1e-20 or float(y_sq.item()) <= 1e-20:
+        return return_ratio.sum() * 0.0
+    ic = (rc * yc).sum() / torch.sqrt(r_sq * y_sq)
+    y_var = (yc * yc).mean().detach()
+    return y_var * (1.0 - ic)
+
+
+def _fusion_training_loss(prediction, ground_truth, base_price, mask, active_news_mask, alpha, ranking_loss="pairwise_hinge"):
+    """Active-news-focused MSE + ranking loss (pairwise_hinge or scale-invariant ic) for fusion training.
+    Keeps src/model.py untouched and avoids 1/N dilution on sparse channels."""
+    if ranking_loss not in ("pairwise_hinge", "ic"):
+        raise ValueError("Unsupported ranking_loss: " + str(ranking_loss))
+    return_ratio = (prediction - base_price) / base_price
+    valid = mask > 0
+    active_valid = valid & (active_news_mask > 0)
+    active_count = int(active_valid.sum().item())
+    if active_count == 0:
+        zero = return_ratio.sum() * 0.0
+        return zero, zero, zero, return_ratio
+    active_f = active_valid.to(dtype=return_ratio.dtype)
+    diff = (return_ratio - ground_truth) * active_f
+    reg_loss = (diff * diff).sum() / float(active_count)
+    if ranking_loss == "ic":
+        rank_loss = _cross_sectional_ic_loss(return_ratio, ground_truth, valid)
+    else:
+        # Pairwise ranking over all valid pairs (i, j) where at least one stock has active news.
+        valid_f = valid.to(dtype=return_ratio.dtype)
+        touch_active = active_f @ valid_f.t() + valid_f @ active_f.t() - active_f @ active_f.t()
+        mask_pw = (valid_f @ valid_f.t()) * (touch_active > 0).to(dtype=return_ratio.dtype)
+        mask_pw = mask_pw * (1.0 - torch.eye(mask_pw.shape[0], device=mask_pw.device, dtype=mask_pw.dtype))
+        pair_count = float(mask_pw.sum().item())
+        if pair_count > 0.0:
+            pre_pw_dif = return_ratio - return_ratio.t()
+            gt_pw_dif = ground_truth.t() - ground_truth
+            rank_loss = (torch.relu(pre_pw_dif * gt_pw_dif) * mask_pw).sum() / pair_count
+        else:
+            rank_loss = return_ratio.sum() * 0.0
+    loss = reg_loss + alpha * rank_loss
+    return loss, reg_loss, rank_loss, return_ratio
+
+
+def batch_forward(model, data, target, device, panel=None, details=False):
     x, price, truth, mask = [tensor(a, device) for a in data.window(int(target))]
+    extra = None
     if panel is None:
         prediction = model(x)
     else:
         news = {k: tensor(v, device) for k, v in panel.decision(int(target)-1).items()
                 if k not in ("decision_idx", "target_idx")}
-        prediction = model(x, price, **news)
+        if details:
+            prediction, info = model(x, price, **news, return_details=True)
+            n = prediction.shape[0]
+            extra = {"baseline_return": info["baseline_return"],
+                     "masks": {c: news[c+"_mask"].reshape(-1, 1).expand(n, 1) for c in ("company", "industry", "market")}}
+        else:
+            prediction = model(x, price, **news)
     if not torch.isfinite(prediction).all():
         raise ValueError("Nonfinite model output.")
+    if details:
+        return prediction, truth, price, mask, extra
     return prediction, truth, price, mask
 
 
-def evaluate(model, data, targets, device, alpha, panel=None, metric_protocol="stockmixer_original"):
+def evaluate(model, data, targets, device, alpha, panel=None, metric_protocol="stockmixer_original", ranking_loss="pairwise_hinge", include_news_subset=True):
     _, get_loss = model_api()
     losses, predictions, truth, masks = [], [], [], []
+    need_subset = panel is not None and include_news_subset
+    base_returns, news_masks = [], {c: [] for c in ("company", "industry", "market")}
     model.eval()
     with torch.inference_mode():
         for target in targets:
-            prediction, y, price, mask = batch_forward(model, data, target, device, panel)
+            if not need_subset:
+                prediction, y, price, mask = batch_forward(model, data, target, device, panel)
+            else:
+                prediction, y, price, mask, extra = batch_forward(model, data, target, device, panel, details=True)
+                base_returns.append(extra["baseline_return"].cpu().numpy()[:, 0])
+                for channel, value in extra["masks"].items():
+                    news_masks[channel].append(value.cpu().numpy()[:, 0])
             loss, mse, rank, rr = get_loss(prediction, y, price, mask, len(data.axis.stock_uids), alpha)
+            if ranking_loss == "ic":
+                rank = _cross_sectional_ic_loss(rr, y, mask > 0)
+                loss = mse + alpha * rank
             if not all(torch.isfinite(value).all() for value in (loss,mse,rank,rr)):
                 raise ValueError("Nonfinite validation/test loss or returns.")
             losses.append([loss.item(), mse.item(), rank.item()])
@@ -196,6 +286,11 @@ def evaluate(model, data, targets, device, alpha, panel=None, metric_protocol="s
     result = original_metrics(p,y,m) if metric_protocol=="stockmixer_original" else metrics(p,y,m) if metric_protocol=="valid_only" else None
     if result is None:
         raise ValueError("Unknown metric protocol.")
+    if need_subset:
+        from .news_subset import news_subset_metrics
+        enabled = getattr(model, "enabled_channels", ("company", "industry", "market"))
+        result["news_subset"] = news_subset_metrics(p, np.stack(base_returns, axis=1), y, m,
+            {c: np.stack(news_masks[c], axis=1) for c in ("company", "industry", "market") if c in enabled})
     averaged=[sum(row[i] for row in losses)/len(losses) for i in range(3)] if getattr(data,"protocol","strict")=="original_reproduction" else np.mean(losses,axis=0).tolist()
     result.update(zip(("loss", "mse_loss", "rank_loss"), averaged))
     return result, (p, y, m)
@@ -243,6 +338,8 @@ def load_panel(path, data, config, require_training_activity=True):
     panel.assert_experiment(data.axis, config["fusion"]["time_mode"],lookback=data.split.lookback)
     if panel.manifest['feature_dim']!=config['fusion']['news_dim']:
         raise ValueError('News panel dimension differs from the configured fusion input')
+    if panel.manifest.get('item_dim',0)!=config['fusion'].get('item_dim',0):
+        raise ValueError('News panel item_dim differs from the configured fusion input')
     if panel.manifest.get("article_encoder",{}).get("model_id")!="ProsusAI/finbert":
         raise ValueError("A real, pinned FinBERT artifact is required; synthetic fixtures cannot train an experiment.")
     channels = config["fusion"]["enabled_channels"]
@@ -256,6 +353,8 @@ def load_panel(path, data, config, require_training_activity=True):
         relation_proof=panel.assert_historical_relations()
         from .relations import require_industry_timing
         require_industry_timing(relation_proof,config['fusion']['time_mode'],channels)
+    if config["fusion"]["time_mode"] == "observed_pit" and panel.manifest.get("edgar_8k_company"):
+        raise ValueError("edgar_8k_company features are retrospective SEC filings and cannot be loaded in observed_pit mode.")
     decisions = data.split.targets("train") - 1
     eligible_price=None
     for channel in channels if require_training_activity else ():
@@ -282,7 +381,13 @@ def make_model(data, config, device, fusion=False):
         if not settings["freeze_backbone"]:
             raise ValueError("First-stage fusion requires a frozen, separately trained strict E0 backbone.")
         model = StockMixerWithNews(model, **{k: settings[k] for k in
-            ("news_dim", "hidden_dim", "dropout", "freeze_backbone", "enabled_channels")})
+            ("news_dim", "hidden_dim", "dropout", "freeze_backbone", "enabled_channels")},
+            market_interaction=settings.get("market_interaction", "none"),
+            company_interaction=settings.get("company_interaction", "none"),
+            gate_bias_init=settings.get("gate_bias_init", -2.0),
+            market_demean=settings.get("market_demean", False),
+            gate_use_base_return=settings.get("gate_use_base_return", True),
+            item_dim=settings.get("item_dim", 0))
     return model.to(device)
 
 
@@ -300,7 +405,7 @@ def load_run_checkpoint(path):
         "history.json","test_metrics.json","test_predictions.npz","sample_ledger.json"))
     status=json.loads((path.parent/"run_status.json").read_text(encoding="utf-8"))
     policy=manifest.get("test_policy","final_best_once")
-    valid_policy=(policy=="final_best_once" and manifest.get("final_test_evaluations")==1) or (
+    valid_policy=(policy in ("final_best_once","reference_epoch_final_best") and manifest.get("final_test_evaluations")==1 and manifest.get("epoch_test_evaluations",0)==0) or (
         policy=="per_epoch" and manifest.get("epoch_test_evaluations")==manifest.get("epochs")
         and manifest.get("test_evaluations")==manifest.get("epochs") and manifest.get("final_test_evaluations")==0)
     if status.get("status")!="completed" or not valid_policy:
@@ -366,7 +471,7 @@ def training_directory(output, structured=False):
         raise
 
 
-def train(project, config, data_dir, output=None, epochs=None, smoke=False, baseline=None, panel_path=None):
+def train(project, config, data_dir, output=None, epochs=None, smoke=False, baseline=None, panel_path=None, extra_configs=None):
     config = copy.deepcopy(config)
     settings = config["training"]
     if epochs is not None:
@@ -410,10 +515,18 @@ def train(project, config, data_dir, output=None, epochs=None, smoke=False, base
         with torch.inference_mode():
             if not torch.equal(model(x, price), model.stock_mixer(x)):
                 raise ValueError("Zero-news equality failed before fusion training.")
-    optimizer = torch.optim.Adam([p for p in model.parameters() if p.requires_grad], lr=float(settings["learning_rate"]))
+    trainable = [p for p in model.parameters() if p.requires_grad]
+    weight_decay = float(settings.get("weight_decay", 0.0))
+    if weight_decay > 0.0:
+        optimizer = torch.optim.AdamW(trainable, lr=float(settings["learning_rate"]), weight_decay=weight_decay)
+    else:
+        optimizer = torch.optim.Adam(trainable, lr=float(settings["learning_rate"]))
+    active_news_loss = bool(fusion and settings.get("active_news_loss", False))
+    ranking_loss = settings.get("ranking_loss", "pairwise_hinge") if fusion else "pairwise_hinge"
     _, get_loss = model_api()
     history, ledger = [], []
     per_epoch=settings["test_policy"]=="per_epoch"
+    ref_epoch=settings["test_policy"]=="reference_epoch_final_best"
     metric_protocol=settings.get("metric_protocol","valid_only")
     test_evaluations=0
     best_test=None
@@ -455,28 +568,70 @@ def train(project, config, data_dir, output=None, epochs=None, smoke=False, base
                 targets = data.split.targets("train").copy()
                 np.random.shuffle(targets)
             train_losses=np.zeros(3,dtype=np.float64)
+            optimizer_steps=0
+            enabled_channels=tuple(config["fusion"]["enabled_channels"]) if fusion else ()
             train_bar=progress_iter(targets,total=len(targets),desc=f"Epoch {epoch:03d} Train")
             for batch_index,target in enumerate(train_bar,start=1):
-                optimizer.zero_grad(set_to_none=True)
-                prediction, y, price, mask = batch_forward(model, data, target, device, panel)
-                loss, mse_loss, rank_loss, _ = get_loss(prediction, y, price, mask, len(data.axis.stock_uids), float(settings["alpha"]))
-                if not all(torch.isfinite(value).all() for value in (loss,mse_loss,rank_loss)):
-                    raise ValueError("Nonfinite training loss.")
-                loss.backward(); optimizer.step()
-                train_losses += [loss.item(),mse_loss.item(),rank_loss.item()]
-                train_bar.set_postfix(loss=format_loss(train_losses[0]/batch_index),rank=format_loss(train_losses[2]/batch_index))
-            train_losses/=len(targets)
-            validation, _ = evaluate(model, data, data.split.targets("validation"), device, float(settings["alpha"]), panel,metric_protocol)
+                active_step=(not fusion) or _batch_has_active_news(panel, data, target, enabled_channels)
+                if active_step:
+                    optimizer.zero_grad(set_to_none=True)
+                    if active_news_loss:
+                        prediction, y, price, mask, extra = batch_forward(model, data, target, device, panel, details=True)
+                        active_news = torch.zeros_like(mask, dtype=torch.bool)
+                        for channel in enabled_channels:
+                            active_news = active_news | (extra["masks"][channel] > 0)
+                        loss, mse_loss, rank_loss, _ = _fusion_training_loss(prediction, y, price, mask, active_news, float(settings["alpha"]), ranking_loss=ranking_loss)
+                    else:
+                        prediction, y, price, mask = batch_forward(model, data, target, device, panel)
+                        loss, mse_loss, rank_loss, _ = get_loss(prediction, y, price, mask, len(data.axis.stock_uids), float(settings["alpha"]))
+                    if not all(torch.isfinite(value).all() for value in (loss,mse_loss,rank_loss)):
+                        raise ValueError("Nonfinite training loss.")
+                    loss.backward(); optimizer.step()
+                    optimizer_steps+=1
+                    train_losses += [loss.item(),mse_loss.item(),rank_loss.item()]
+                elif not active_news_loss:
+                    # Frozen backbone + zero active news yields exact zero gradients; skipping
+                    # backward/step prevents Adam momentum drift across zero-news trading days.
+                    with torch.no_grad():
+                        prediction, y, price, mask = batch_forward(model, data, target, device, panel)
+                        loss, mse_loss, rank_loss, _ = get_loss(prediction, y, price, mask, len(data.axis.stock_uids), float(settings["alpha"]))
+                        if not all(torch.isfinite(value).all() for value in (loss,mse_loss,rank_loss)):
+                            raise ValueError("Nonfinite training loss.")
+                    train_losses += [loss.item(),mse_loss.item(),rank_loss.item()]
+                seen = optimizer_steps if active_news_loss else batch_index
+                if seen > 0:
+                    train_bar.set_postfix(loss=format_loss(train_losses[0]/seen),rank=format_loss(train_losses[2]/seen))
+            denom = optimizer_steps if active_news_loss else len(targets)
+            if denom > 0:
+                train_losses/=denom
+            validation, _ = evaluate(model, data, data.split.targets("validation"), device, float(settings["alpha"]), panel, metric_protocol, ranking_loss)
             epoch_test,test_arrays=None,None
+            console_test=None
             if per_epoch:
-                epoch_test,test_arrays=evaluate(model,data,data.split.targets("test"),device,float(settings["alpha"]),panel,metric_protocol)
+                epoch_test,test_arrays=evaluate(model, data, data.split.targets("test"), device, float(settings["alpha"]), panel, metric_protocol, ranking_loss)
                 test_evaluations+=1
+                console_test=epoch_test
+            elif ref_epoch:
+                # Reference-only console print (same visual format as E0); never stored in history/checkpoints,
+                # and full Test (+ news_subset) is computed strictly once at the end on best Val checkpoint.
+                console_test,_=evaluate(model, data, data.split.targets("test"), device, float(settings["alpha"]), panel, metric_protocol, ranking_loss, False)
             row={"epoch":epoch,"train_loss":float(train_losses[0]),"train_mse_loss":float(train_losses[1]),"train_rank_loss":float(train_losses[2])}
+            if fusion:
+                row["optimizer_steps"]=optimizer_steps
             for prefix,perf in (("val",validation),("test",epoch_test)):
                 if perf is not None:
                     for key,source in (("loss","loss"),("mse_loss","mse_loss"),("rank_loss","rank_loss"),
                         ("mse","mse"),("ic","IC"),("ric","RIC"),("prec_10","prec_10"),("sharpe5","sharpe5")):
                         row[prefix+"_"+key]=perf.get(source)
+                    any_report=(perf.get("news_subset") or {}).get("channels",{}).get("any",{})
+                    if any_report:
+                        cell=any_report.get("cell") or {}
+                        cross=any_report.get("cross_section_on_active_days") or {}
+                        row[prefix+"_news_cells"]=any_report["active_cells"]
+                        row[prefix+"_news_mse_diff"]=cell.get("mse_diff")
+                        row[prefix+"_news_rankic_final"]=cross.get("RankIC_final")
+                        row[prefix+"_news_rankic_base"]=cross.get("RankIC_base")
+                        row[prefix+"_news_top10_changed_days"]=cross.get("days_top10_changed")
             history.append(row)
             checkpoint = dict(common, epoch=epoch, validation=validation, epoch_test=epoch_test, model_state_dict=model.state_dict(),
                               optimizer_state_dict=optimizer.state_dict())
@@ -497,7 +652,7 @@ def train(project, config, data_dir, output=None, epochs=None, smoke=False, base
             if original:
                 write_json(directory/"epoch_samples.json",epoch_samples)
             print(compact_epoch_summary(epoch,int(settings["epochs"]),float(train_losses[0]),validation["loss"],validation,
-                epoch_test or {"IC":None,"RIC":None,"sharpe5":None},epoch_time,estimated_remaining,best_epoch,"val_loss",validation["loss"]),flush=True)
+                console_test or {"IC":None,"RIC":None,"sharpe5":None},epoch_time,estimated_remaining,best_epoch,"val_loss",validation["loss"]),flush=True)
             refresh_training(directory,output)
         checkpoint = torch.load(directory / "best_model.pt", map_location=device, weights_only=True)
         model.load_state_dict(checkpoint["model_state_dict"], strict=True)
@@ -505,7 +660,7 @@ def train(project, config, data_dir, output=None, epochs=None, smoke=False, base
             # Reuse the test result of the validation-selected epoch; no extra test or test-driven selection.
             test=best_test
         else:
-            test, arrays = evaluate(model, data, data.split.targets("test"), device, float(settings["alpha"]), panel,metric_protocol)
+            test, arrays = evaluate(model, data, data.split.targets("test"), device, float(settings["alpha"]), panel, metric_protocol, ranking_loss)
             test_evaluations+=1
             np.savez(directory / "test_predictions.npz", prediction=arrays[0], truth=arrays[1], mask=arrays[2],target_indices=data.split.targets("test"))
             write_json(directory / "test_metrics.json", test)
@@ -523,7 +678,7 @@ def train(project, config, data_dir, output=None, epochs=None, smoke=False, base
             files=file_manifest(directory))
         write_json(directory / "manifest.json", manifest)
         print_training_footer(output,manifest['best_epoch'],test,time.time()-start_time,epoch_times)
-        publish_training(directory,output,data_contract=getattr(data,"manifest",None))
+        publish_training(directory,output,data_contract=getattr(data,"manifest",None),extra_configs=extra_configs)
     return manifest
 
 

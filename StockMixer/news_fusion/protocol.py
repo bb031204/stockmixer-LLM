@@ -13,7 +13,7 @@ import yaml
 
 from .io import digest, digest_file, file_manifest, new_artifact, now, read_records, verify_files, write_json
 from .time_axis import Axis
-from .validation import integer, finite_number
+from .validation import ITEM_DIM, MAX_NEWS_DIM, integer, finite_number
 
 SCHEMA = "stockmixer_strict_v1"
 PROJECT = Path(__file__).resolve().parents[1]
@@ -52,7 +52,9 @@ def validate_config(config):
     if set(config)-{"workflow"}!={"schema_version","dataset",*sections}:
         raise ValueError("Missing or unknown top-level configuration key.")
     for section,fields in sections.items():
-        if not isinstance(config[section],dict) or set(config[section])-({"metric_protocol"} if section=="training" else set())!=fields:
+        optional={"training":{"metric_protocol","weight_decay","active_news_loss","ranking_loss"},
+                  "fusion":{"market_interaction","company_interaction","gate_bias_init","market_demean","gate_use_base_return","item_dim"}}.get(section,set())
+        if not isinstance(config[section],dict) or set(config[section])-optional!=fields:
             raise ValueError("Missing or unknown configuration field in "+section)
     if config["dataset"] not in ("NASDAQ", "NYSE", "SP500"):
         raise ValueError("Unknown dataset.")
@@ -62,8 +64,8 @@ def validate_config(config):
         raise ValueError("The pinned released backbone/labels support lookback=16 and steps=1 only.")
     if config["data"]["preprocessing"] not in ("train_max_ratio","original"):
         raise ValueError("Use original or train_max_ratio preprocessing with a matching data artifact.")
-    if config["training"]["selection_metric"] != "val_loss" or config["training"]["test_policy"] not in ("final_best_once","per_epoch"):
-        raise ValueError("Use validation loss selection and test_policy=per_epoch or final_best_once.")
+    if config["training"]["selection_metric"] != "val_loss" or config["training"]["test_policy"] not in ("final_best_once","per_epoch","reference_epoch_final_best"):
+        raise ValueError("Use validation loss selection and test_policy=per_epoch, final_best_once, or reference_epoch_final_best.")
     if integer(config["model"]["scale_argument"],"scale_argument",1)!=3:
         raise ValueError("scale_argument is ineffective in this pinned model; keep the recorded value 3.")
     settings=config["training"]
@@ -72,6 +74,21 @@ def validate_config(config):
     integer(settings["epochs"],"epochs",1)
     finite_number(settings["learning_rate"],"learning_rate",strictly_positive=True)
     finite_number(settings["alpha"],"alpha",minimum=0)
+    is_baseline_mode=isinstance(config.get("workflow"),dict) and config["workflow"].get("mode")=="baseline"
+    if "weight_decay" in settings:
+        if is_baseline_mode:
+            raise ValueError("weight_decay is only supported for fusion training, not pinned E0 baseline.")
+        finite_number(settings["weight_decay"],"weight_decay",minimum=0)
+    if "active_news_loss" in settings:
+        if is_baseline_mode:
+            raise ValueError("active_news_loss is only supported for fusion training, not pinned E0 baseline.")
+        if not isinstance(settings["active_news_loss"],bool):
+            raise ValueError("active_news_loss must be a boolean.")
+    if "ranking_loss" in settings:
+        if is_baseline_mode:
+            raise ValueError("ranking_loss is only supported for fusion training, not pinned E0 baseline.")
+        if settings["ranking_loss"] not in ("pairwise_hinge","ic"):
+            raise ValueError("ranking_loss must be pairwise_hinge or ic.")
     integer(settings["numpy_seed"],"numpy_seed",0,2**32-1)
     integer(settings["torch_seed"],"torch_seed",0,2**63-1)
     if not isinstance(settings["device"],str) or re.fullmatch(r"auto|cpu|cuda(?::\d+)?",settings["device"]) is None:
@@ -79,13 +96,32 @@ def validate_config(config):
     fusion=config["fusion"]
     if fusion["freeze_backbone"] is not True:
         raise ValueError("This fusion protocol requires freeze_backbone=true.")
-    integer(fusion['news_dim'],'news_dim',9,776)
+    integer(fusion['news_dim'],'news_dim',8,MAX_NEWS_DIM)
+    if "item_dim" in fusion:
+        item_dim=integer(fusion["item_dim"],"fusion.item_dim",0,ITEM_DIM)
+        if fusion["news_dim"]<8+item_dim:
+            raise ValueError("fusion.news_dim must be at least 8 + fusion.item_dim.")
     integer(fusion["hidden_dim"],"hidden_dim",1)
     if not 0<=finite_number(fusion["dropout"],"dropout",minimum=0)<1:
         raise ValueError("dropout must be below 1.")
     channels=fusion["enabled_channels"]
     if not isinstance(channels,list) or not all(isinstance(c,str) for c in channels) or len(set(channels))!=len(channels) or not set(channels)<={"company","industry","market"}:
         raise ValueError("enabled_channels must be a list of unique, supported channel names.")
+    if fusion.get("market_interaction","none") not in ("none","backbone_state","backbone_state_demeaned"):
+        raise ValueError("fusion.market_interaction must be none, backbone_state, or backbone_state_demeaned.")
+    if fusion.get("company_interaction","none") not in ("none","backbone_state"):
+        raise ValueError("fusion.company_interaction must be none or backbone_state.")
+    if "gate_bias_init" in fusion:
+        gate_bias=finite_number(fusion["gate_bias_init"],"fusion.gate_bias_init",minimum=-5.0)
+        if gate_bias>2.0:
+            raise ValueError("fusion.gate_bias_init must be in [-5.0, 2.0].")
+    if "market_demean" in fusion:
+        if not isinstance(fusion["market_demean"],bool):
+            raise ValueError("fusion.market_demean must be a boolean.")
+        if fusion["market_demean"] and fusion.get("market_interaction","none") not in ("backbone_state","backbone_state_demeaned"):
+            raise ValueError("fusion.market_demean requires backbone_state market_interaction.")
+    if "gate_use_base_return" in fusion and not isinstance(fusion["gate_use_base_return"],bool):
+        raise ValueError("fusion.gate_use_base_return must be a boolean.")
     if fusion["time_mode"] not in ("retrospective","simulated_pit","observed_pit"):
         raise ValueError("Unsupported news time_mode.")
     for section,names in (("data",("dataset_root","axis_dir","identity_mapping","processed_csv_root")),("news",("source_root","adapted_snapshot"))):

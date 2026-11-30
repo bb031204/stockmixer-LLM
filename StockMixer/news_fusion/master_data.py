@@ -150,6 +150,10 @@ def index_fields(source, cik):
     issuer = re.search(r'([\w][\w\s.,/&()\\\-]+)\s+\(Filer\)\s+CIK\s*:\s*0*' + str(int(cik)) + r'\b', page.text)
     if not day or not sic or not issuer:
         raise ValueError('Historical filing date/CIK/SIC evidence is incomplete')
+    if re.search(r'class=[\'"][^\'"]*\bcompanyInfo\b',source):
+        from .additional_reference import index_issuer_sic
+        if index_issuer_sic(source,cik)!=sic.group(1):
+            raise ValueError('SEC SIC is missing for the target CIK or belongs to another filing participant')
     docs = []
     for row in page.rows:
         if len(row) >= 4 and row[2].get('href') and row[3]['text'] in ('8-K', '10-K', '10-Q', 'EX-99.1', 'EX-99.01'):

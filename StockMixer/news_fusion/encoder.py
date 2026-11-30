@@ -6,7 +6,7 @@ from collections import Counter
 from pathlib import Path
 import numpy as np
 import torch
-from .io import SCHEMA, digest, digest_file, file_manifest, new_artifact, now, write_json, write_records
+from .io import CpuProgress, SCHEMA, digest, digest_file, file_manifest, new_artifact, now, write_json, write_records
 
 LABELS = ("positive", "negative", "neutral")
 PREPROCESSING = "title_summary_nfkc_v1"
@@ -80,7 +80,10 @@ def encode_articles(articles,backend,output,cache,batch_size=16,table_format="js
     metadata = backend.metadata
     fingerprint = digest(metadata)
     results,pending,counts = {},[],Counter()
-    for a in articles:
+    print('[ENCODE] 正在检查%d篇文章的FinBERT编码缓存。' % len(articles),flush=True)
+    cache_progress=CpuProgress('FinBERT缓存检查',len(articles),min_total=1,min_interval=2.0)
+    for scanned,a in enumerate(articles,1):
+        cache_progress.update(scanned)
         if a["input_status"] != "ready":
             continue
         key = digest([a["source_id"],a["input_text_hash"],fingerprint])
@@ -93,6 +96,9 @@ def encode_articles(articles,backend,output,cache,batch_size=16,table_format="js
             counts["cache_hit"]+=1
         else:
             pending.append((a,path))
+    cache_progress.update(len(articles),force=True)
+    print('[ENCODE] 缓存检查完成：命中%d篇，待编码%d篇，不可用%d篇。' %
+          (counts['cache_hit'],len(pending),len(articles)-counts['cache_hit']-len(pending)),flush=True)
     index,size=0,batch_size
     while index<len(pending):
         chunk=pending[index:index+size]

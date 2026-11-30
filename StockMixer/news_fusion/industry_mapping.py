@@ -12,6 +12,46 @@ from .time_axis import Axis
 
 _CHECKED_SEC={}
 
+
+def display_identity(dictionary,axis,index):
+    from .reference_supplement import reference_catalog
+    catalog=getattr(dictionary,'_reference_catalog_cache',None)
+    if catalog is None:
+        catalog=reference_catalog(dictionary);dictionary._reference_catalog_cache=catalog
+    row=catalog.get(axis.stock_uids[index])
+    if row is None:return {}
+    ticker=axis.source.get('tickers',[s.split(':',1)[1] for s in axis.stock_uids])[index]
+    if row['dataset']!=axis.dataset or row['ticker']!=ticker or int(row['array_index'])!=index:
+        raise ValueError('Display security name does not match dataset stock axis')
+    return {'reference_security_name':row['security_name'],'reference_company_name':row['company_name'] or None,
+            'instrument_type':row['instrument_type'],'name_source_url':row['source_url'],
+            'name_source_sha256':row['source_file_sha256'],'name_historical_identity_verified':False}
+
+
+def all_reference_reverse(dataset,dictionary,rows):
+    groups=defaultdict(list)
+    for row in rows:
+        groups[row['industry_key']].append({k:row[k] for k in ('stock_uid','array_index','dataset_ticker')})
+    return {'dataset':dataset,'dictionary_sha256':dictionary.sha256,
+            'status':'undated_reference_retrospective_only','industries':dict(groups)}
+
+
+def verify_reference_tables(directory,dictionary,axes,archive,sp):
+    manifest=json.loads((Path(directory)/'manifest.json').read_text(encoding='utf-8'))
+    if manifest.get('mapping_schema_version',1)<2:return
+    from .reference_membership import memberships
+    combined=[]
+    for name,axis in axes.items():
+        rows=memberships(axis,dictionary,archive,sp,dictionary.manifest['created_at'])
+        if rows!=read_records(Path(directory)/(name+'_reference_experiment_memberships.jsonl')):
+            raise ValueError('Reference memberships differ from independently replayed sources')
+        expected=all_reference_reverse(name,dictionary,rows)
+        if json.loads((Path(directory)/(name+'_all_industry_to_stocks.json')).read_text(encoding='utf-8'))!=expected:
+            raise ValueError('All-classification reverse index differs from source memberships')
+        combined.extend(rows)
+    actual=[r for r in read_records(Path(directory)/'reference_experiment_memberships.jsonl') if r['dataset'] in axes]
+    if combined!=actual:raise ValueError('Combined reference table differs from dataset memberships')
+
 def verify_master_artifact(directory):
     directory=Path(directory)
     path=directory/'manifest.json'
@@ -61,7 +101,29 @@ def reference_inputs(archive,sp,dictionary):
         if len(rows)!=1:raise ValueError('SP500 sector source differs from dictionary')
         by_ticker[item['Symbol']].append(rows[0]['key']);company_names[item['Symbol']]=item['Name']
     references['SP500']=by_ticker
-    return references,company_names,{'archive_sha256':archive_hash,'sp500_csv_sha256':sp_hash}
+    pins={'archive_sha256':archive_hash,'sp500_csv_sha256':sp_hash}
+    from .reference_supplement import load_supplement,supplemental_pin
+    supplement=load_supplement(dictionary)
+    for row in supplement:
+        dataset,ticker,key=row['dataset'],row['dataset_ticker'],row['industry_key']
+        if references[dataset].get(ticker) and key not in references[dataset][ticker]:
+            raise ValueError('Supplement conflicts with an original dataset classification')
+        if key not in references[dataset][ticker]:references[dataset][ticker].append(key)
+    if supplement:pins['reference_supplement_sha256']=supplemental_pin(dictionary)
+    from .cross_classification import FILE,load_cross
+    if FILE in dictionary.manifest.get('files',{}):
+        load_cross(dictionary)
+        from .reference_supplement import bundle_path
+        pins['cross_classification_sha256']=digest_file(bundle_path(dictionary,FILE))
+    from .additional_reference import FILE as EXTRA,load_additional
+    extra=load_additional(dictionary)
+    for row in extra:
+        choices=references[row['dataset']][row['dataset_ticker']]
+        if not choices:choices.append(row['industry_key'])
+    if extra:
+        from .reference_supplement import bundle_path
+        pins['additional_reference_sha256']=digest_file(bundle_path(dictionary,EXTRA))
+    return references,company_names,pins
 
 
 def build_mapping(project,config,base):
@@ -97,6 +159,7 @@ def build_mapping(project,config,base):
                      'verified_observation_count':len(observations),
                      'verified_industry_keys':sorted({dictionary.by_code[(m['industry_standard'],m['industry_version'],m['industry_code'])]['key'] for m in observations}),
                      'continuous_historical_membership_verified':False}
+                row.update(display_identity(dictionary,axis,i))
                 rows.append(row)
             assert len(rows)==len(axis.stock_uids) and [r['array_index'] for r in rows]==list(range(len(rows)))
             write_records(directory/(dataset+'_stock_industry.jsonl'),rows)
@@ -113,6 +176,7 @@ def build_mapping(project,config,base):
             reference_rows=reference_members(axis,dictionary,path(settings['reference_archive']),sp,dictionary.manifest['created_at'])
             reference_all.extend(reference_rows)
             write_records(directory/(dataset+'_reference_experiment_memberships.jsonl'),reference_rows)
+            write_json(directory/(dataset+'_all_industry_to_stocks.json'),all_reference_reverse(dataset,dictionary,reference_rows))
             summary[dataset]={'stocks':len(rows),'reference_matched_stocks':sum(bool(r['reference_industry_key']) for r in rows),
                 'reference_unmatched_stocks':sum(not r['reference_industry_key'] for r in rows),
                 'stocks_with_verified_dated_observations':sum(bool(r['verified_observation_count']) for r in rows),
@@ -127,6 +191,7 @@ def build_mapping(project,config,base):
             raise ValueError('Reference sources changed during mapping publication')
         write_json(directory/'manifest.json',{'kind':'dataset_industry_axis_mapping','created_at':now(),
             'dictionary_sha256':dictionary.sha256,'dictionary_version':dictionary.manifest['version'],
+            'mapping_schema_version':2,
             'datasets':summary,'master_input_sha256':master_pins,
             'reference_sources':reference_pins,
             'undated_references_enabled_for_training':False,'model_modified':False,'finbert_inference_run':False,
@@ -171,6 +236,10 @@ def verified_mapping(directory,dictionary,axes,securities,memberships,references
         for i,row in enumerate(rows):
             ticker=axis.source.get('tickers',[s.split(':',1)[1] for s in axis.stock_uids])[i]
             if row.get('dataset_ticker')!=ticker:raise ValueError('Mapping dataset ticker differs from the stock axis')
+            if manifest.get('mapping_schema_version',1)>=2:
+                expected_display=display_identity(dictionary,axis,i)
+                if any(row.get(k)!=v for k,v in expected_display.items()):
+                    raise ValueError('Mapping display identity differs from pinned reference catalog')
             obs=[m for m in members if m['stock_uid']==axis.stock_uids[i]]
             keys=sorted({dictionary.by_code[(m['industry_standard'],m['industry_version'],m['industry_code'])]['key'] for m in obs})
             if type(row.get('verified_observation_count')) is not int or row['verified_observation_count']!=len(obs) or row.get('verified_industry_keys')!=keys or row.get('continuous_historical_membership_verified') is not False:
@@ -182,7 +251,7 @@ def verified_mapping(directory,dictionary,axes,securities,memberships,references
             if references is not None:
                 choices=sorted(set(references[name].get(ticker,[])))
                 if len(choices)>1 or key!=(choices[0] if choices else None):raise ValueError('Reference stock industry differs from original dataset evidence')
-                if row.get('reference_company_name')!=((company_names or {}).get(ticker) if name=='SP500' else None):
+                if manifest.get('mapping_schema_version',1)<2 and row.get('reference_company_name')!=((company_names or {}).get(ticker) if name=='SP500' else None):
                     raise ValueError('Reference company name differs from original dataset evidence')
             if key:grouped[key].append({k:row[k] for k in ('stock_uid','array_index','dataset_ticker')})
         expected_reverse={'dataset':name,'status':'undated_reference_not_training_eligible','dictionary_sha256':dictionary.sha256,'industries':dict(grouped)}
@@ -211,6 +280,7 @@ def ensure_mapping(project,config,base):
     tables,_=master_inputs(project,config)
     references,names,ref_pins=reference_inputs(path(settings['reference_archive']),path(base['data']['dataset_root'])/'SP500/sp500_ticker.csv',dictionary)
     manifest=verified_mapping(output,dictionary,axes,tables[0],tables[1],references,names)
+    verify_reference_tables(output,dictionary,axes,path(settings['reference_archive']),path(base['data']['dataset_root'])/'SP500/sp500_ticker.csv')
     if manifest.get('reference_sources')!=ref_pins:
         raise ValueError('Reference source changed; select a new mapping output version')
     return manifest['datasets']

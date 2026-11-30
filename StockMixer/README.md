@@ -31,4 +31,4 @@ python scripts/20_train_test.py
 
 当前配置为NASDAQ、原始`original_reproduction`与`retrospective`探索性实验，启用市场和行业通道。原始训练候选存在验证标签重叠；无日期行业参考成员也不等同于真实历史成员，不得称为无泄漏PIT。切换strict须准备同协议数据及E0。
 
-训练、测试与自动预测统一保存在`outputs/YYYYMMDD_HHMMSS_数据集_E0或fusion/`；新闻准备及完整验收位于`outputs/artifacts/news/`。详细检查口径见[最终验收说明](docs/FINAL_NEWS_ACCEPTANCE.md)。
+训练、测试与自动预测统一保存在`outputs/YYYYMMDD_HHMMSS_数据集_E0或fusion/`；新闻准备及完整验收位于`outputs/artifacts/news/`。详细检查口径见[最终验收说明](docs/FINAL_NEWS_ACCEPTANCE.md)，行业通道漏斗诊断见[INDUSTRY_FUNNEL_20261124.md](docs/INDUSTRY_FUNNEL_20261124.md)，更多文档索引见[docs/README.md](docs/README.md)。

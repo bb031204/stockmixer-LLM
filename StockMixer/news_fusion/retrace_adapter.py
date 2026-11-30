@@ -16,13 +16,17 @@ def import_retrace(batch, output, axes_dir=None, allow_partial=False):
             manifest=json.loads((batch/'manifest.json').read_text(encoding='utf-8'))
             if manifest.get('classification_contract')!='dictionary-scope-replacement-1':
                 raise ValueError('Fresh dictionary/scope replacement required; legacy classification unions cannot activate training')
-            from .io import digest_file
-            for name,expected in manifest['files'].items():
+            from .io import digest_file,CpuProgress
+            print('[IMPORT] 导入前复核%d个上游文件。' % len(manifest['files']),flush=True)
+            check=CpuProgress('导入前上游文件校验',len(manifest['files']),min_total=1,min_interval=2.0)
+            for index,(name,expected) in enumerate(manifest['files'].items(),1):
                 path=(batch/name).resolve()
                 try:path.relative_to(batch)
                 except ValueError:raise ValueError('Retrace manifest escaped its batch') from None
                 if not path.is_file() or digest_file(path)!=expected:
                     raise ValueError('Retrace files changed since acceptance: '+name)
+                check.update(index)
+            check.update(len(manifest['files']),force=True)
     from .source_adapter import adapt_snapshot
     return adapt_snapshot(batch/'adapted',output,axes_dir,markets=('US',))
 
@@ -40,6 +44,9 @@ def automated_industry_reviews(articles, minimum):
         for item in impacts:
             quote=item.get('industry_scope_quote') or ''
             score=confidence(item.get('confidence'))
+            if item.get('grounding_policy')=='semantic_evidence_v2':
+                from .semantic_evidence import semantic_claim
+                if not semantic_claim(a,item,'industry',minimum):good=False;break
             if (item.get('propagation_approved') is not True or score is None or score<minimum
                     or len(quote)<8 or (quote not in source and not bound_quote(a,'industry_impacts',quote))):
                 good=False;break

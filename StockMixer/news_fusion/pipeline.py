@@ -137,6 +137,12 @@ def validate_news_protocol(config):
     # supported only as explicitly labelled retrospective reproduction.
     if config.get('pipeline', {}).get('data_protocol', 'strict') == 'original' and config['panel']['mode'] != 'retrospective':
         raise ValueError('Original reproduction requires panel.mode: retrospective; it is not a leakage-free PIT experiment')
+    sic = config.get('edgar_8k_sic')
+    if sic and sic.get('artifact') and sic.get('policy') == 'bracketed_interpolation' and config['panel']['mode'] != 'retrospective':
+        raise ValueError('edgar_8k_sic policy bracketed_interpolation is retrospective-only; use pit_locf for observed_pit')
+    comp = config.get('edgar_8k_company')
+    if comp and comp.get('company_features') and config['panel']['mode'] == 'observed_pit':
+        raise ValueError('edgar_8k_company filings use retrospective SEC 8-K timestamps and cannot be used for observed_pit')
 
 
 def validate_baseline_source(parent, data, expected):
@@ -170,6 +176,9 @@ def checked_state(project, config):
         if artifact.get('kind')=='sec_sic_dated_historical_observations':
             from .master_data import verify_observations
             verify_observations(path)
+        elif artifact.get('kind')=='sec_8k_index_sic_memberships':
+            from .edgar_8k_sic import verify_artifact as verify_edgar_sic
+            verify_edgar_sic(path)
     return state
 
 
@@ -259,11 +268,16 @@ def readiness(panel, config, data=None, feature_dir=None):
 
 
 def validate_panel_settings(panel,config,axis=None):
+    from .configuration import effective_item_dim, effective_projection_components
     validate_news_protocol(config)
     if axis is not None:
         panel.assert_experiment(axis,config['panel']['mode'],config['panel']['decision_lookback'])
     p=config['panel'];m=panel.manifest
-    if m['feature_dim']!=config['fusion']['news_dim'] or m['feature_dim']!=p['projection_components']+8:
+    eff_components=effective_projection_components(p)
+    eff_item_dim=effective_item_dim(p)
+    if m.get('use_item_features',False)!=bool(p.get('use_item_features',False)) or m.get('item_dim',0)!=eff_item_dim:
+        raise ValueError('Panel item feature policy differs from current config; rebuild panels')
+    if m['feature_dim']!=config['fusion']['news_dim'] or m['feature_dim']!=eff_components+8+eff_item_dim:
         raise ValueError('Panel news dimension differs from configured projection/fusion')
     for field in ('lookback_sessions','simulated_latency_seconds'):
         if m.get(field)!=p[field]:raise ValueError('Panel differs from configured '+field)
@@ -271,14 +285,24 @@ def validate_panel_settings(panel,config,axis=None):
         raise ValueError('Panel differs from configured decay_tau_sessions')
     if m.get('relation_time_basis','decision_and_event')!=p.get('relation_time_basis','decision_and_event'):
         raise ValueError('Panel relation time basis differs from configured policy')
-    transform=m['transform'];expected='train_only_pca' if p['projection']=='pca' else 'fixed_random_projection'
-    if transform.get('fit_mode')!=expected or transform.get('components',m['feature_dim']-8)!=p['projection_components']:
+    transform=m['transform']
+    expected='disabled' if eff_components==0 else ('train_only_pca' if p['projection']=='pca' else 'fixed_random_projection')
+    if transform.get('fit_mode')!=expected or transform.get('components',m['feature_dim']-8-m.get('item_dim',0))!=eff_components:
         raise ValueError('Panel projection differs from current config')
     if expected=='fixed_random_projection' and transform.get('seed')!=p['projection_seed']:
         raise ValueError('Panel random projection seed differs from current config')
     expected_reference=config.get('pipeline',{}).get('industry_membership_mode','verified_historical')=='reference_retrospective'
     if m.get('historical_industry_membership_verified') is False and not expected_reference:
         raise ValueError('Panel contains exploratory undated industry references; config requires verified history')
+    sic=config.get('edgar_8k_sic')
+    expected_sic_policy=sic['policy'] if (sic and sic.get('artifact')) else None
+    if m.get('edgar_8k_sic_policy')!=expected_sic_policy:
+        raise ValueError('Panel edgar_8k_sic policy differs from current config; rebuild panels')
+    comp=config.get('edgar_8k_company')
+    comp_enabled=bool(comp and comp.get('company_features'))
+    comp_info=m.get('edgar_8k_company')
+    if comp_enabled!=(comp_info is not None):
+        raise ValueError('Panel edgar_8k_company policy differs from current config; rebuild panels')
     channel=config.get('market_channel')
     quality=m.get('market_quality')
     if (channel is None)!=(quality is None):
@@ -388,7 +412,6 @@ class Pipeline:
                 raise ValueError('Industry inference cache schema/prompt/source changed; rebuild relations')
             self.pin_artifact(self.state['industry_inference_artifact'])
         if step in ('validate','prepare'):
-            if step=='prepare':self.step_validate()
             getattr(self,'step_'+step)();return
         if step in ('setup','encode'):
             getattr(self,'step_'+step)()
@@ -421,6 +444,10 @@ class Pipeline:
                     raise ValueError('Panel historical relations differ from current preparation')
                 if (panel.manifest.get('market_routing') or {}).get('manifest_sha256')!=digest_file(Path(artifacts['market_routes'])/'manifest.json'):
                     raise ValueError('Panel market routes differ from current preparation')
+                comp_features=self.edgar_8k_company_features()
+                comp_info=panel.manifest.get('edgar_8k_company')
+                if (comp_features is not None)!=(comp_info is not None) or (comp_features is not None and comp_info.get('features_manifest_sha256',comp_info.get('manifest_sha256'))!=digest_file(Path(comp_features)/'manifest.json')):
+                    raise ValueError('Panel edgar_8k_company features differ from current config')
                 self.pin_artifact(artifacts['panel']);del panel
             elif step in ('baseline','train'):
                 from .experiment import load_run_checkpoint,validate_checkpoint,load_panel
@@ -708,10 +735,28 @@ class Pipeline:
         if scope_path:self.pin_artifact(scope_path)
         self.state['industry_scope_review']=scope_summary
         write_json(self.root/'industry_scope_readiness.json',scope_summary)
+        edgar_sic_cfg = self.config.get('edgar_8k_sic')
+        edgar_sic_path = None
+        if edgar_sic_cfg and edgar_sic_cfg.get('artifact'):
+            if edgar_sic_cfg['policy'] == 'bracketed_interpolation' and self.config['panel']['mode'] != 'retrospective':
+                raise ValueError('edgar_8k_sic bracketed_interpolation cannot be used for observed PIT')
+            if dictionary is None:
+                raise ValueError('edgar_8k_sic requires industry_dictionary to be configured')
+            edgar_sic_path = self.resolve(edgar_sic_cfg['artifact'])
+            self.pin_artifact(edgar_sic_path)
         for name, axis in self.axes.items():
             path = self.root / (name + '_relations')
+            if edgar_sic_path is not None:
+                from .edgar_8k_sic import verify_artifact as verify_edgar_sic
+                verify_edgar_sic(
+                    edgar_sic_path,
+                    axis=axis,
+                    dictionary=dictionary,
+                    expected_policy=edgar_sic_cfg['policy'],
+                    expected_max_gap_days=edgar_sic_cfg['max_gap_days'],
+                )
             if not path.exists():
-                build_relations(axis, articles, paths, path, provenance,policy={'version':'evidence_mapping_v3','industry_min_confidence':self.settings['industry_min_confidence']},dictionary=dictionary,reference_sources=(self.resolve(self.config['industry_dictionary']['reference_archive']),self.resolve(self.base['data']['dataset_root'])/'SP500/sp500_ticker.csv') if self.settings.get('industry_membership_mode')=='reference_retrospective' else None)
+                build_relations(axis, articles, paths, path, provenance,policy={'version':'evidence_mapping_v3','industry_min_confidence':self.settings['industry_min_confidence']},dictionary=dictionary,reference_sources=(self.resolve(self.config['industry_dictionary']['reference_archive']),self.resolve(self.base['data']['dataset_root'])/'SP500/sp500_ticker.csv') if self.settings.get('industry_membership_mode')=='reference_retrospective' else None,edgar_8k_sic_artifact=edgar_sic_path)
             verify_artifact(path)
             self.state['artifacts'][name]['relations'] = str(path)
 
@@ -721,6 +766,11 @@ class Pipeline:
         value=copy.deepcopy(value)
         if value['official_events']:value['official_events']=str(self.resolve(value['official_events']))
         return value
+
+    def edgar_8k_company_features(self):
+        comp=self.config.get('edgar_8k_company')
+        if not comp or not comp.get('company_features'):return None
+        return str(self.resolve(comp['company_features']))
 
     def step_schedule(self):
         for name,axis in self.axes.items():
@@ -732,8 +782,13 @@ class Pipeline:
     def step_panels(self):
         for step in ('encode', 'publish', 'relations'):
             self.require(step)
+        from .configuration import effective_projection_components
         from .panel import build_panel
         p = self.config['panel']
+        eff_components = effective_projection_components(p)
+        comp_features = self.edgar_8k_company_features()
+        if comp_features is not None:
+            self.pin_artifact(comp_features)
         for name, axis in self.axes.items():
             artifacts = self.state['artifacts'][name]
             schedule = self.root / (name + '_decision_schedule.jsonl')
@@ -749,8 +804,8 @@ class Pipeline:
                 build_panel(axis, Schedule(axis, read_records(schedule)), self.state['features'],
                             read_records(relations / 'article_stock_link.jsonl'), read_records(relations / 'industry_memberships.jsonl'),
                             path, p['mode'], p['projection'], p['lookback_sessions'], p['decay_tau_sessions'],
-                            p['simulated_latency_seconds'], p['projection_seed'], p['decision_lookback'], artifacts['market_routes'],relations,components=p['projection_components'],relation_time_basis=p.get('relation_time_basis','decision_and_event'),
-                            market_channel=self.market_channel())
+                            p['simulated_latency_seconds'], p['projection_seed'], p['decision_lookback'], artifacts['market_routes'],relations,components=eff_components,relation_time_basis=p.get('relation_time_basis','decision_and_event'),
+                            market_channel=self.market_channel(),edgar_8k_company=comp_features,use_item_features=bool(p.get('use_item_features',False)))
             artifacts.update(panel=str(path), schedule=str(schedule))
             self.save()
 
@@ -759,6 +814,7 @@ class Pipeline:
         from .dataset import NewsPanel
         reports = {}
         for name, artifacts in self.state['artifacts'].items():
+            print('[VALIDATE] loading news panel for ' + name + '...', flush=True)
             panel = NewsPanel(artifacts['panel'])
             validate_panel_settings(panel,self.config,self.axes[name])
             from .protocol import load_market
@@ -769,8 +825,10 @@ class Pipeline:
                     raise ValueError('Prepared market data is missing: '+str(data_path))
                 from .protocol import prepare_market
                 prepare_market(self.project,expected,data_path)
+            print('[VALIDATE] loading market data & running final acceptance audit for ' + name + '...', flush=True)
             data=load_market(data_path,self.project)
             reports[name] = readiness(panel, self.config,data,self.state.get('features'))
+            print('[VALIDATE] ' + name + ' ready=' + str(reports[name]['ready']), flush=True)
             del panel
         write_json(self.root / 'readiness.json', reports)
         self.state['readiness'] = reports
@@ -830,6 +888,10 @@ class Pipeline:
             validate_baseline_source(parent, data, config)
 
     def step_train(self):
+        import time
+        from .io import format_cpu_duration
+        started=time.monotonic()
+        print('[TRAIN] [1/3] verifying prepared artifacts & E0 baseline...', flush=True)
         self.require('prepare')
         if not self.base['llm']['enabled']:
             raise ValueError('Enable llm.enabled in stockmixer.yaml before training fusion')
@@ -839,12 +901,14 @@ class Pipeline:
         for name, artifacts in self.state['artifacts'].items():
             if artifacts.get('fusion_training'):
                 continue
+            print(f'[TRAIN] [2/3] compiling fusion config for {name} (elapsed={format_cpu_duration(time.monotonic()-started)})...', flush=True)
             configured=copy.deepcopy(base)
             configured['market_name']=name
             configured['llm']['config']=str(self.llm_path)
             compile_config(self.project,self.base_path,configured,name)
             path = self.root / (name + '_fusion.config.yaml')
             path.write_text(yaml.safe_dump(configured,allow_unicode=True,sort_keys=False),encoding='utf-8')
+            print(f'[TRAIN] [3/3] launching training workflow for {name} (elapsed={format_cpu_duration(time.monotonic()-started)})...', flush=True)
             result = run_workflow(path, self.project)
             artifacts['fusion_training'] = result['training_directory']
             self.save()

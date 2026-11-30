@@ -1,0 +1,70 @@
+[CPU] reading routing provenance:  58.9% (113.7/193.1MB) elapsed=2s ETA=1s
+[CPU] reading routing provenance: 100.0% (193.1/193.1MB) elapsed=3s ETA=0s
+[CPU] NewsPanel(NASDAQ, dim=8) loaded in 26s
+[WORKFLOW] loading market data for NASDAQ...
+[WORKFLOW] verifying news panel & baseline E0 checkpoint...
+[CPU] reading routing provenance:  51.5% (99.5/193.1MB) elapsed=2s ETA=2s
+[CPU] reading routing provenance: 100.0% (193.1/193.1MB) elapsed=4s ETA=0s
+[CPU] NewsPanel(NASDAQ, dim=8) loaded in 26s
+[WORKFLOW] starting training loop (loading tensors onto device)...
+[CPU] reading routing provenance:  56.4% (108.9/193.1MB) elapsed=2s ETA=2s
+[CPU] reading routing provenance: 100.0% (193.1/193.1MB) elapsed=3s ETA=0s
+[CPU] NewsPanel(NASDAQ, dim=8) loaded in 26s
+
+====================================================================================================
+StockMixer Training + Market News Fusion
+====================================================================================================
+[RUN   ] time=2026-11-29T03:11:15+08:00  output=outputs\20261129_030958_NASDAQ_fusion_c_nc_dateshift31
+[ENV   ] Python=3.9.25  PyTorch=2.7.1+cu128  CUDA=True  GPU=NVIDIA GeForce RTX 5070 Laptop GPU  device=cuda
+[SEED  ] numpy=123456789  torch=12345678
+[DATA  ] market=NASDAQ  dataset=outputs\artifacts\market_original\NASDAQ  stock_num=1026  actual_stocks=1026  fea_num=5  actual_features=5  trade_dates=1245
+[SPLIT ] train target candidates=16-771  val target=756-1007  test target=1008-1244
+[WINDOW] lookback=16  steps=1  train_candidates=756  train_steps=740  val_offsets=252  test_offsets=237
+[TRAIN ] epochs=30  lr=0.0005  alpha=1  market_num=20  activation_tag=GELU  selection=val_loss (min)  protocol=original_reproduction
+[SCALES] branch_lengths=[16, 16, 8]  temporal_dim=40
+[PARAM ] total=46182  trainable=1096
+----------------------------------------------------------------------------------------------------
+BEST MODEL Epoch=001/30 TrainLoss=0.000447 ValLoss=0.000519 ValIC=.0473 ValRIC=.3522 ValPrec@10=.5369 ValSR=2.8125 TestIC=.0347 TestRIC=.3629 TestSR=1.1767 Select=val_loss:0.000519 EpochTime=16s ETA=8m11s BestEpoch=001
+BEST MODEL Epoch=002/30 TrainLoss=0.000446 ValLoss=0.000519 ValIC=.0473 ValRIC=.3524 ValPrec@10=.5369 ValSR=2.8711 TestIC=.0346 TestRIC=.3614 TestSR=1.2757 Select=val_loss:0.000519 EpochTime=15s ETA=7m40s BestEpoch=002
+BEST MODEL Epoch=003/30 TrainLoss=0.000443 ValLoss=0.000519 ValIC=.0469 ValRIC=.3508 ValPrec@10=.5369 ValSR=2.8886 TestIC=.0347 TestRIC=.3651 TestSR=1.2189 Select=val_loss:0.000519 EpochTime=16s ETA=7m21s BestEpoch=003
+BEST MODEL Epoch=004/30 TrainLoss=0.000444 ValLoss=0.000519 ValIC=.0469 ValRIC=.3512 ValPrec@10=.5369 ValSR=2.8549 TestIC=.0347 TestRIC=.3647 TestSR=1.1511 Select=val_loss:0.000519 EpochTime=15s ETA=7m02s BestEpoch=004
+           Epoch=005/30 TrainLoss=0.000441 ValLoss=0.00052 ValIC=.0455 ValRIC=.3462 ValPrec@10=.5377 ValSR=3.0424 TestIC=.0342 TestRIC=.3689 TestSR=.9299 Select=val_loss:0.00052 EpochTime=17s ETA=6m50s BestEpoch=004
+           Epoch=006/30 TrainLoss=0.000445 ValLoss=0.000521 ValIC=.0467 ValRIC=.3505 ValPrec@10=.5401 ValSR=2.9707 TestIC=.0336 TestRIC=.3539 TestSR=1.1606 Select=val_loss:0.000521 EpochTime=16s ETA=6m33s BestEpoch=004
+           Epoch=007/30 TrainLoss=0.000441 ValLoss=0.000519 ValIC=.0462 ValRIC=.3484 ValPrec@10=.5373 ValSR=2.9944 TestIC=.0345 TestRIC=.3676 TestSR=1.072 Select=val_loss:0.000519 EpochTime=17s ETA=6m21s BestEpoch=004
+BEST MODEL Epoch=008/30 TrainLoss=0.000441 ValLoss=0.000519 ValIC=.0469 ValRIC=.3508 ValPrec@10=.5373 ValSR=2.8551 TestIC=.0346 TestRIC=.3638 TestSR=1.1223 Select=val_loss:0.000519 EpochTime=16s ETA=6m03s BestEpoch=008
+           Epoch=009/30 TrainLoss=0.000443 ValLoss=0.000519 ValIC=.0464 ValRIC=.3492 ValPrec@10=.5369 ValSR=2.964 TestIC=.0345 TestRIC=.3669 TestSR=1.0596 Select=val_loss:0.000519 EpochTime=17s ETA=5m49s BestEpoch=008
+BEST MODEL Epoch=010/30 TrainLoss=0.000441 ValLoss=0.000519 ValIC=.0467 ValRIC=.35 ValPrec@10=.5381 ValSR=2.7901 TestIC=.0346 TestRIC=.3648 TestSR=1.0712 Select=val_loss:0.000519 EpochTime=16s ETA=5m32s BestEpoch=010
+           Epoch=011/30 TrainLoss=0.000442 ValLoss=0.000519 ValIC=.0459 ValRIC=.3473 ValPrec@10=.5373 ValSR=3.0172 TestIC=.0343 TestRIC=.3677 TestSR=.9826 Select=val_loss:0.000519 EpochTime=17s ETA=5m17s BestEpoch=010
+           Epoch=012/30 TrainLoss=0.000435 ValLoss=0.000519 ValIC=.0463 ValRIC=.3487 ValPrec@10=.5373 ValSR=3.0049 TestIC=.0345 TestRIC=.3661 TestSR=.9939 Select=val_loss:0.000519 EpochTime=16s ETA=5m00s BestEpoch=010
+BEST MODEL Epoch=013/30 TrainLoss=0.000442 ValLoss=0.000519 ValIC=.0466 ValRIC=.3498 ValPrec@10=.5381 ValSR=2.8768 TestIC=.0346 TestRIC=.3648 TestSR=.8916 Select=val_loss:0.000519 EpochTime=16s ETA=4m43s BestEpoch=013
+           Epoch=014/30 TrainLoss=0.000443 ValLoss=0.000519 ValIC=.0461 ValRIC=.3481 ValPrec@10=.5373 ValSR=3.0328 TestIC=.0344 TestRIC=.3664 TestSR=.9189 Select=val_loss:0.000519 EpochTime=15s ETA=4m25s BestEpoch=013
+           Epoch=015/30 TrainLoss=0.000443 ValLoss=0.000519 ValIC=.0462 ValRIC=.3484 ValPrec@10=.5373 ValSR=3.0041 TestIC=.0344 TestRIC=.3663 TestSR=.9168 Select=val_loss:0.000519 EpochTime=16s ETA=4m09s BestEpoch=013
+BEST MODEL Epoch=016/30 TrainLoss=0.000442 ValLoss=0.000519 ValIC=.0468 ValRIC=.3499 ValPrec@10=.5377 ValSR=2.7865 TestIC=.0345 TestRIC=.3623 TestSR=1.0214 Select=val_loss:0.000519 EpochTime=16s ETA=3m52s BestEpoch=016
+           Epoch=017/30 TrainLoss=0.000443 ValLoss=0.000519 ValIC=.0461 ValRIC=.3483 ValPrec@10=.5373 ValSR=2.9819 TestIC=.0343 TestRIC=.366 TestSR=.9491 Select=val_loss:0.000519 EpochTime=17s ETA=3m36s BestEpoch=016
+BEST MODEL Epoch=018/30 TrainLoss=0.000441 ValLoss=0.000519 ValIC=.0467 ValRIC=.3494 ValPrec@10=.5389 ValSR=2.7977 TestIC=.0345 TestRIC=.3625 TestSR=.9088 Select=val_loss:0.000519 EpochTime=16s ETA=3m19s BestEpoch=018
+           Epoch=019/30 TrainLoss=0.00044 ValLoss=0.000519 ValIC=.0462 ValRIC=.3479 ValPrec@10=.5393 ValSR=3.0224 TestIC=.0344 TestRIC=.3645 TestSR=.8666 Select=val_loss:0.000519 EpochTime=18s ETA=3m03s BestEpoch=018
+           Epoch=020/30 TrainLoss=0.000442 ValLoss=0.00052 ValIC=.0466 ValRIC=.3491 ValPrec@10=.5381 ValSR=2.9423 TestIC=.0338 TestRIC=.3548 TestSR=.9085 Select=val_loss:0.00052 EpochTime=17s ETA=2m47s BestEpoch=018
+           Epoch=021/30 TrainLoss=0.000444 ValLoss=0.000519 ValIC=.0459 ValRIC=.3473 ValPrec@10=.5377 ValSR=3.0025 TestIC=.0343 TestRIC=.3658 TestSR=.8604 Select=val_loss:0.000519 EpochTime=17s ETA=2m30s BestEpoch=018
+           Epoch=022/30 TrainLoss=0.00044 ValLoss=0.000519 ValIC=.0464 ValRIC=.3486 ValPrec@10=.5377 ValSR=2.9953 TestIC=.0344 TestRIC=.3642 TestSR=.9137 Select=val_loss:0.000519 EpochTime=16s ETA=2m14s BestEpoch=018
+BEST MODEL Epoch=023/30 TrainLoss=0.000439 ValLoss=0.000518 ValIC=.0466 ValRIC=.3494 ValPrec@10=.5389 ValSR=2.8612 TestIC=.0343 TestRIC=.3615 TestSR=.9212 Select=val_loss:0.000518 EpochTime=16s ETA=1m57s BestEpoch=023
+           Epoch=024/30 TrainLoss=0.000438 ValLoss=0.000519 ValIC=.0455 ValRIC=.346 ValPrec@10=.5377 ValSR=3.0138 TestIC=.034 TestRIC=.3666 TestSR=.8201 Select=val_loss:0.000519 EpochTime=17s ETA=1m40s BestEpoch=023
+           Epoch=025/30 TrainLoss=0.000442 ValLoss=0.000519 ValIC=.0462 ValRIC=.3484 ValPrec@10=.5389 ValSR=2.9644 TestIC=.0343 TestRIC=.3641 TestSR=.8869 Select=val_loss:0.000519 EpochTime=16s ETA=1m23s BestEpoch=023
+           Epoch=026/30 TrainLoss=0.000442 ValLoss=0.000519 ValIC=.0457 ValRIC=.3468 ValPrec@10=.5385 ValSR=2.9803 TestIC=.0341 TestRIC=.3656 TestSR=.8575 Select=val_loss:0.000519 EpochTime=15s ETA=1m06s BestEpoch=023
+           Epoch=027/30 TrainLoss=0.00044 ValLoss=0.000519 ValIC=.0468 ValRIC=.3497 ValPrec@10=.5381 ValSR=2.8195 TestIC=.0343 TestRIC=.3592 TestSR=.9586 Select=val_loss:0.000519 EpochTime=16s ETA=50s BestEpoch=023
+           Epoch=028/30 TrainLoss=0.00044 ValLoss=0.00052 ValIC=.0451 ValRIC=.3451 ValPrec@10=.5377 ValSR=3.0312 TestIC=.0337 TestRIC=.3665 TestSR=1.0377 Select=val_loss:0.00052 EpochTime=16s ETA=33s BestEpoch=023
+           Epoch=029/30 TrainLoss=0.000443 ValLoss=0.000519 ValIC=.0467 ValRIC=.3496 ValPrec@10=.5381 ValSR=2.8651 TestIC=.0342 TestRIC=.3584 TestSR=.8047 Select=val_loss:0.000519 EpochTime=16s ETA=16s BestEpoch=023
+           Epoch=030/30 TrainLoss=0.00044 ValLoss=0.000519 ValIC=.0459 ValRIC=.3473 ValPrec@10=.5381 ValSR=2.9804 TestIC=.0341 TestRIC=.3651 TestSR=.8505 Select=val_loss:0.000519 EpochTime=16s ETA=0s BestEpoch=023
+----------------------------------------------------------------------------------------------------
+Final Test  best=023 loss=0.000425 mse=0.000392 rank=0.000033
+Metrics     IC=.03433 RIC=.36155 P10=.53207 SR=.92118
+[OUTPUT] total_time=8m30s  avg_epoch=16s
+[FILE  ] best_model=outputs\20261129_030958_NASDAQ_fusion_c_nc_dateshift31\checkpoints\best_model.pt
+[FILE  ] history=outputs\20261129_030958_NASDAQ_fusion_c_nc_dateshift31\tables\history.csv
+[FILE  ] metrics=outputs\20261129_030958_NASDAQ_fusion_c_nc_dateshift31\tables\metrics.json
+[FILE  ] figures=outputs\20261129_030958_NASDAQ_fusion_c_nc_dateshift31\figures
+====================================================================================================
+[CPU] reading routing provenance:  54.0% (104.2/193.1MB) elapsed=2s ETA=2s
+[CPU] reading routing provenance: 100.0% (193.1/193.1MB) elapsed=4s ETA=0s
+[CPU] NewsPanel(NASDAQ, dim=8) loaded in 27s
+[FILE  ] predictions=outputs\20261129_030958_NASDAQ_fusion_c_nc_dateshift31\predictions\predictions.csv
+[FILE  ] workflow=outputs\reports\20261129_030958_NASDAQ_fusion_c_nc_dateshift31_workflow\workflow.json

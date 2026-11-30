@@ -226,7 +226,7 @@ def verify_bundle(root):
 
 
 
-def publish_training(archive,root,data_contract=None,console_log=None):
+def publish_training(archive,root,data_contract=None,console_log=None,extra_configs=None):
     archive,root=Path(archive),Path(root)
     if archive.resolve()!= (root/"_artifact").resolve():
         raise ValueError("A training bundle must contain its own immutable _artifact directory.")
@@ -235,6 +235,11 @@ def publish_training(archive,root,data_contract=None,console_log=None):
     refresh_training(archive,root)
     if data_contract is not None:
         write_json(root/"configs/data_contract.json",data_contract)
+    for name,payload in (extra_configs or {}).items():
+        target=(root/"configs"/name).resolve()
+        if target.parent!=(root/"configs").resolve():
+            raise ValueError("Invalid extra config filename: "+str(name))
+        target.write_bytes(payload)
     if console_log is not None:
         copy_atomic(console_log,root/"logs/train.log")
     elif not (root/"logs/train.log").exists():
@@ -251,6 +256,12 @@ def publish_training(archive,root,data_contract=None,console_log=None):
         writer=csv.writer(stream);writer.writerow(["metric","best_validation","final_test"])
         for key in ("loss","mse_loss","rank_loss","mse","IC","RIC","prec_10","sharpe5") if manifest.get("metric_protocol")=="stockmixer_original" else ("loss","mse_loss","rank_loss","mse","rmse","IC","RankIC","ICIR","RIC","prec_10","sharpe5"):
             writer.writerow([key,manifest["validation"].get(key),manifest["test"].get(key)])
+    if "news_subset" in manifest["test"] or "news_subset" in manifest["validation"]:
+        from .news_subset import flat_rows
+        with (root/"tables/news_subset.csv").open("w",encoding="utf-8-sig",newline="") as stream:
+            writer=csv.writer(stream);writer.writerow(["split","channel","metric","final","base","final_minus_base"])
+            writer.writerows(flat_rows("best_validation",manifest["validation"].get("news_subset")))
+            writer.writerows(flat_rows("test",manifest["test"].get("news_subset")))
     plot_history(root,json.loads((archive/"history.json").read_text(encoding="utf-8")))
     sys.stdout.flush();sys.stderr.flush()
     bundle={"schema_version":SCHEMA,"kind":"training_bundle","created_at":now(),"dataset":manifest["dataset"],

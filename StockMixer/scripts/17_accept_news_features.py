@@ -129,14 +129,16 @@ def run(argv=None):
             market_routes_before_evidence_filter=len(routes),market_routes_after_evidence_filter=len(allowed),
             market_route_evidence_basis=bases,pca_train_articles=len(eligible),time_mapping_rejections=rejections)
         panel_path=root/(dataset+'_panel')
+        from news_fusion.configuration import effective_projection_components
+        eff_comp=effective_projection_components(config['panel'])
         try:
-            compress(vectors,sorted(eligible),config['panel']['projection_components'],config['panel']['projection'],config['panel']['projection_seed'])
+            compress(vectors,sorted(eligible),eff_comp,config['panel']['projection'],config['panel']['projection_seed'])
         except ValueError as e:
             final['blockers'].append(str(e));final['projection_passed']=False
         else:
             pc=config['panel']
             build_panel(axis,schedule,features,links,members,panel_path,pc['mode'],pc['projection'],pc['lookback_sessions'],pc['decay_tau_sessions'],
-                pc['simulated_latency_seconds'],pc['projection_seed'],pc['decision_lookback'],route_dir,relations,pc['projection_components'],pc['relation_time_basis'],quality)
+                pc['simulated_latency_seconds'],pc['projection_seed'],pc['decision_lookback'],route_dir,relations,eff_comp,pc['relation_time_basis'],quality)
             audited=audit_panel(NewsPanel(panel_path),data,config,features)
             final.update(audited);final['projection_passed']=True
         final['ready']=not final['blockers'] and final['panel_materialized'] and not frozen['partial']

@@ -4,7 +4,7 @@ import json
 import re
 from pathlib import Path
 import yaml
-from .validation import integer,finite_number
+from .validation import ITEM_DIM, MAX_NEWS_DIM, integer, finite_number
 
 
 def mapping(value,fields,label):
@@ -22,6 +22,14 @@ def nonempty(value,label,nullable=False):
 def boolean(value,label):
     if not isinstance(value,bool):
         raise ValueError(label+' must be boolean')
+
+
+def effective_projection_components(panel_settings):
+    return int(panel_settings['projection_components']) if panel_settings.get('use_embedding', True) else 0
+
+
+def effective_item_dim(panel_settings):
+    return ITEM_DIM if panel_settings.get('use_item_features', False) else 0
 
 
 def read_yaml(path):
@@ -80,11 +88,17 @@ def load_llm_config(path):
     for key in ('industry_batch_artifact','industry_batch_base_snapshot','industry_batch_snapshot_output','industry_batch_legacy_snapshot'):
         c['pipeline'].setdefault(key,None)
     c['pipeline'].setdefault('allow_automated_industry_scope',False)
-    # market_channel 为可选段：缺省时不加入配置，避免改变已有流水线状态的配置指纹。
-    mapping({k:v for k,v in c.items() if k!='market_channel'},('industry_dictionary','historical_master','schema_version','news_root','adapted_snapshot','baseline_checkpoint','panels','market_routes','review','finbert','panel','fusion','training','pipeline'),'llm config')
+    # market_channel / edgar_8k_sic / edgar_8k_company 为可选段：缺省时不加入配置，避免改变已有流水线状态的配置指纹。
+    mapping({k:v for k,v in c.items() if k not in ('market_channel','edgar_8k_sic','edgar_8k_company')},('industry_dictionary','historical_master','schema_version','news_root','adapted_snapshot','baseline_checkpoint','panels','market_routes','review','finbert','panel','fusion','training','pipeline'),'llm config')
     if c.get('market_channel') is not None:
         from .market_quality import validate_settings as validate_market_channel
         validate_market_channel(c['market_channel'])
+    if c.get('edgar_8k_sic') is not None:
+        from .edgar_8k_sic import validate_settings as validate_edgar_8k_sic
+        validate_edgar_8k_sic(c['edgar_8k_sic'])
+    if c.get('edgar_8k_company') is not None:
+        from .edgar_8k_company import validate_settings as validate_edgar_8k_company
+        validate_edgar_8k_company(c['edgar_8k_company'])
     validate_settings(c['pipeline'])
     validate_review_settings(c['review'])
     if c['schema_version']!='stockmixer_llm_config_v1':
@@ -110,31 +124,71 @@ def load_llm_config(path):
     if re.fullmatch(r'cpu|cuda(?::\d+)?',f['device']) is None:
         raise ValueError('finbert.device must be cpu, cuda or cuda:<index>')
     p=c['panel']
+    p.setdefault('use_embedding',True)
     p.setdefault('projection_components',32)
     p.setdefault('relation_time_basis','decision_and_event')
     if p['relation_time_basis'] not in ('decision_and_event','event_date'):
         raise ValueError('Unknown panel relation_time_basis')
-    mapping(p,('relation_time_basis','decision_lookback','mode','projection','projection_seed','projection_components','lookback_sessions','decay_tau_sessions','simulated_latency_seconds'),'panel')
-    components=integer(p['projection_components'],'projection_components',1,768)
+    optional_panel={'use_item_features'}
+    mapping({k:v for k,v in p.items() if k not in optional_panel} if isinstance(p,dict) else p,
+        ('use_embedding','relation_time_basis','decision_lookback','mode','projection','projection_seed','projection_components','lookback_sessions','decay_tau_sessions','simulated_latency_seconds'),'panel')
+    boolean(p['use_embedding'],'panel.use_embedding')
+    if 'use_item_features' in p:
+        boolean(p['use_item_features'],'panel.use_item_features')
+    components=integer(p['projection_components'],'projection_components',1 if p['use_embedding'] else 0,768)
+    effective_components=effective_projection_components(p)
+    eff_item_dim=effective_item_dim(p)
     if p['decision_lookback']!=16 or isinstance(p['decision_lookback'],bool) or p['mode'] not in ('retrospective','simulated_pit','observed_pit') or p['projection'] not in ('pca','random_projection'):
         raise ValueError('Unsupported panel window/time/projection')
     integer(p['projection_seed'],'projection_seed',0,2**32-1)
     integer(p['lookback_sessions'],'lookback_sessions',1)
     finite_number(p['decay_tau_sessions'],'decay_tau_sessions',strictly_positive=True)
     finite_number(p['simulated_latency_seconds'],'simulated_latency_seconds',minimum=0)
-    mapping(c['fusion'],('enabled_channels','news_dim','hidden_dim','dropout','freeze_backbone'),'fusion')
     fusion=c['fusion']
+    optional_fusion={'market_interaction','company_interaction','gate_bias_init','market_demean','gate_use_base_return'}
+    mapping({k:v for k,v in fusion.items() if k not in optional_fusion} if isinstance(fusion,dict) else fusion,
+        ('enabled_channels','news_dim','hidden_dim','dropout','freeze_backbone'),'fusion')
+    if fusion.get('market_interaction','none') not in ('none','backbone_state','backbone_state_demeaned'):
+        raise ValueError('fusion.market_interaction must be none, backbone_state, or backbone_state_demeaned')
+    if fusion.get('company_interaction','none') not in ('none','backbone_state'):
+        raise ValueError('fusion.company_interaction must be none or backbone_state')
+    if 'gate_bias_init' in fusion:
+        gate_bias=finite_number(fusion['gate_bias_init'],'fusion.gate_bias_init',minimum=-5.0)
+        if gate_bias>2.0:
+            raise ValueError('fusion.gate_bias_init must be in [-5.0, 2.0]')
+    if 'market_demean' in fusion:
+        boolean(fusion['market_demean'],'fusion.market_demean')
+        if fusion['market_demean'] and fusion.get('market_interaction','none') not in ('backbone_state','backbone_state_demeaned'):
+            raise ValueError('fusion.market_demean requires backbone_state market_interaction')
+    if 'gate_use_base_return' in fusion:
+        boolean(fusion['gate_use_base_return'],'fusion.gate_use_base_return')
     channels=fusion['enabled_channels']
     if not isinstance(channels,list) or not channels or not all(isinstance(v,str) for v in channels) or len(set(channels))!=len(channels) or not set(channels)<={'company','industry','market'}:
         raise ValueError('fusion.enabled_channels must be nonempty, unique known channels')
-    if fusion['freeze_backbone'] is not True or integer(fusion['news_dim'],'news_dim',9,776)!=components+8:
-        raise ValueError('Fusion requires a frozen backbone and news_dim=projection_components+8')
+    expected_news_dim=effective_components+8+eff_item_dim
+    if fusion['news_dim']=='auto':
+        fusion['news_dim']=expected_news_dim
+    if fusion['freeze_backbone'] is not True or integer(fusion['news_dim'],'news_dim',8,MAX_NEWS_DIM)!=expected_news_dim:
+        raise ValueError('Fusion requires a frozen backbone and news_dim matching enabled panel features (8 + optional embedding + optional item features)')
     integer(fusion['hidden_dim'],'hidden_dim',1)
     if not 0<=finite_number(fusion['dropout'],'dropout',minimum=0)<1:
         raise ValueError('Fusion dropout must be below 1')
-    mapping(c['training'],('epochs','learning_rate'),'llm training')
-    integer(c['training']['epochs'],'llm epochs',1)
-    finite_number(c['training']['learning_rate'],'llm learning_rate',strictly_positive=True)
+    t=c['training']
+    optional_training={'weight_decay','alpha','active_news_loss','ranking_loss','test_policy'}
+    mapping({k:v for k,v in t.items() if k not in optional_training} if isinstance(t,dict) else t,
+        ('epochs','learning_rate'),'llm training')
+    integer(t['epochs'],'llm epochs',1)
+    finite_number(t['learning_rate'],'llm learning_rate',strictly_positive=True)
+    if 'weight_decay' in t:
+        finite_number(t['weight_decay'],'llm weight_decay',minimum=0)
+    if 'alpha' in t:
+        finite_number(t['alpha'],'llm alpha',minimum=0)
+    if 'active_news_loss' in t:
+        boolean(t['active_news_loss'],'llm active_news_loss')
+    if t.get('ranking_loss','pairwise_hinge') not in ('pairwise_hinge','ic'):
+        raise ValueError('llm ranking_loss must be pairwise_hinge or ic')
+    if t.get('test_policy','per_epoch') not in ('final_best_once','per_epoch','reference_epoch_final_best'):
+        raise ValueError('llm test_policy must be final_best_once, per_epoch, or reference_epoch_final_best')
     return c
 
 
@@ -221,6 +275,11 @@ def compile_config(project,path,raw,dataset=None):
             validate_panel_settings(panel,llm,Axis.load(axis_path))
             del panel
     fusion=copy.deepcopy(llm['fusion']) if llm else {'enabled_channels':['market'],'news_dim':40,'hidden_dim':32,'dropout':0.,'freeze_backbone':True}
+    eff_item_dim=effective_item_dim(llm['panel']) if llm else 0
+    if llm and fusion.get('news_dim')=='auto':
+        fusion['news_dim']=effective_projection_components(llm['panel'])+8+eff_item_dim
+    if eff_item_dim>0:
+        fusion['item_dim']=eff_item_dim
     fusion['time_mode']=llm['panel']['mode'] if llm else 'retrospective'
     training=dict(t,selection_metric='val_loss',test_policy='per_epoch',metric_protocol='stockmixer_original')
     if llm:
