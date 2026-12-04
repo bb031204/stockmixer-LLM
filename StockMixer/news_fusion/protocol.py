@@ -53,7 +53,7 @@ def validate_config(config):
         raise ValueError("Missing or unknown top-level configuration key.")
     for section,fields in sections.items():
         optional={"training":{"metric_protocol","weight_decay","active_news_loss","ranking_loss"},
-                  "fusion":{"market_interaction","company_interaction","gate_bias_init","market_demean","gate_use_base_return","item_dim"}}.get(section,set())
+                  "fusion":{"market_interaction","company_interaction","industry_interaction","gate_bias_init","market_demean","industry_demean","gate_use_base_return","industry_gate_use_base_return","item_dim","group_item_features","use_pead_context","freeze_channels","stage1_checkpoint"}}.get(section,set())
         if not isinstance(config[section],dict) or set(config[section])-optional!=fields:
             raise ValueError("Missing or unknown configuration field in "+section)
     if config["dataset"] not in ("NASDAQ", "NYSE", "SP500"):
@@ -107,10 +107,23 @@ def validate_config(config):
     channels=fusion["enabled_channels"]
     if not isinstance(channels,list) or not all(isinstance(c,str) for c in channels) or len(set(channels))!=len(channels) or not set(channels)<={"company","industry","market"}:
         raise ValueError("enabled_channels must be a list of unique, supported channel names.")
-    if fusion.get("market_interaction","none") not in ("none","backbone_state","backbone_state_demeaned"):
-        raise ValueError("fusion.market_interaction must be none, backbone_state, or backbone_state_demeaned.")
-    if fusion.get("company_interaction","none") not in ("none","backbone_state"):
-        raise ValueError("fusion.company_interaction must be none or backbone_state.")
+    if fusion.get("market_interaction","none") not in ("none","backbone_state","backbone_state_demeaned","film_orth"):
+        raise ValueError("fusion.market_interaction must be none, backbone_state, backbone_state_demeaned, or film_orth.")
+    if fusion.get("company_interaction","none") not in ("none","backbone_state","backbone_state_orth","backbone_state_cap"):
+        raise ValueError("fusion.company_interaction must be none, backbone_state, backbone_state_orth, or backbone_state_cap.")
+    if fusion.get("industry_interaction","none") not in ("none","backbone_state","backbone_state_orth","backbone_state_cap"):
+        raise ValueError("fusion.industry_interaction must be none, backbone_state, backbone_state_orth, or backbone_state_cap.")
+    if "freeze_channels" in fusion:
+        fc=fusion["freeze_channels"]
+        if not isinstance(fc,list) or not all(isinstance(v,str) for v in fc) or len(set(fc))!=len(fc) or not set(fc)<=set(channels):
+            raise ValueError("fusion.freeze_channels must be a list of unique channels subset of enabled_channels.")
+        if channels and set(fc)==set(channels):
+            raise ValueError("fusion.freeze_channels cannot freeze all enabled_channels.")
+    if "stage1_checkpoint" in fusion and fusion["stage1_checkpoint"] is not None:
+        if not isinstance(fusion["stage1_checkpoint"],str) or not fusion["stage1_checkpoint"].strip():
+            raise ValueError("fusion.stage1_checkpoint must be null or a nonempty path.")
+        if not fusion.get("freeze_channels"):
+            raise ValueError("fusion.stage1_checkpoint requires nonempty fusion.freeze_channels.")
     if "gate_bias_init" in fusion:
         gate_bias=finite_number(fusion["gate_bias_init"],"fusion.gate_bias_init",minimum=-5.0)
         if gate_bias>2.0:
@@ -118,10 +131,21 @@ def validate_config(config):
     if "market_demean" in fusion:
         if not isinstance(fusion["market_demean"],bool):
             raise ValueError("fusion.market_demean must be a boolean.")
-        if fusion["market_demean"] and fusion.get("market_interaction","none") not in ("backbone_state","backbone_state_demeaned"):
-            raise ValueError("fusion.market_demean requires backbone_state market_interaction.")
+        if fusion["market_demean"] and fusion.get("market_interaction","none") not in ("backbone_state","backbone_state_demeaned","film_orth"):
+            raise ValueError("fusion.market_demean requires backbone_state or film_orth market_interaction.")
+    if "industry_demean" in fusion and not isinstance(fusion["industry_demean"],bool):
+        raise ValueError("fusion.industry_demean must be a boolean.")
     if "gate_use_base_return" in fusion and not isinstance(fusion["gate_use_base_return"],bool):
         raise ValueError("fusion.gate_use_base_return must be a boolean.")
+    if "industry_gate_use_base_return" in fusion and fusion["industry_gate_use_base_return"] is not None and not isinstance(fusion["industry_gate_use_base_return"],bool):
+        raise ValueError("fusion.industry_gate_use_base_return must be null or a boolean.")
+    if "group_item_features" in fusion:
+        if not isinstance(fusion["group_item_features"],bool):
+            raise ValueError("fusion.group_item_features must be a boolean.")
+        if fusion["group_item_features"] and fusion.get("item_dim",0)!=ITEM_DIM:
+            raise ValueError("fusion.group_item_features requires fusion.item_dim=11.")
+    if "use_pead_context" in fusion and not isinstance(fusion["use_pead_context"],bool):
+        raise ValueError("fusion.use_pead_context must be a boolean.")
     if fusion["time_mode"] not in ("retrospective","simulated_pit","observed_pit"):
         raise ValueError("Unsupported news time_mode.")
     for section,names in (("data",("dataset_root","axis_dir","identity_mapping","processed_csv_root")),("news",("source_root","adapted_snapshot"))):

@@ -145,23 +145,45 @@ def load_llm_config(path):
     finite_number(p['decay_tau_sessions'],'decay_tau_sessions',strictly_positive=True)
     finite_number(p['simulated_latency_seconds'],'simulated_latency_seconds',minimum=0)
     fusion=c['fusion']
-    optional_fusion={'market_interaction','company_interaction','gate_bias_init','market_demean','gate_use_base_return'}
+    optional_fusion={'market_interaction','company_interaction','industry_interaction','gate_bias_init','market_demean','industry_demean','gate_use_base_return','industry_gate_use_base_return','group_item_features','use_pead_context','freeze_channels','stage1_checkpoint'}
     mapping({k:v for k,v in fusion.items() if k not in optional_fusion} if isinstance(fusion,dict) else fusion,
         ('enabled_channels','news_dim','hidden_dim','dropout','freeze_backbone'),'fusion')
-    if fusion.get('market_interaction','none') not in ('none','backbone_state','backbone_state_demeaned'):
-        raise ValueError('fusion.market_interaction must be none, backbone_state, or backbone_state_demeaned')
-    if fusion.get('company_interaction','none') not in ('none','backbone_state'):
-        raise ValueError('fusion.company_interaction must be none or backbone_state')
+    if fusion.get('market_interaction','none') not in ('none','backbone_state','backbone_state_demeaned','film_orth'):
+        raise ValueError('fusion.market_interaction must be none, backbone_state, backbone_state_demeaned, or film_orth')
+    if fusion.get('company_interaction','none') not in ('none','backbone_state','backbone_state_orth','backbone_state_cap'):
+        raise ValueError('fusion.company_interaction must be none, backbone_state, backbone_state_orth, or backbone_state_cap')
+    if fusion.get('industry_interaction','none') not in ('none','backbone_state','backbone_state_orth','backbone_state_cap'):
+        raise ValueError('fusion.industry_interaction must be none, backbone_state, backbone_state_orth, or backbone_state_cap')
+    if 'freeze_channels' in fusion:
+        fc=fusion['freeze_channels']
+        if not isinstance(fc,list) or not all(isinstance(v,str) for v in fc) or len(set(fc))!=len(fc) or not set(fc)<=set(fusion['enabled_channels']):
+            raise ValueError('fusion.freeze_channels must be a list of unique channels subset of enabled_channels')
+        if set(fc)==set(fusion['enabled_channels']):
+            raise ValueError('fusion.freeze_channels cannot freeze all enabled_channels')
+    if 'stage1_checkpoint' in fusion:
+        nonempty(fusion['stage1_checkpoint'],'fusion.stage1_checkpoint',True)
+        if fusion['stage1_checkpoint'] is not None and not fusion.get('freeze_channels'):
+            raise ValueError('fusion.stage1_checkpoint requires nonempty fusion.freeze_channels')
     if 'gate_bias_init' in fusion:
         gate_bias=finite_number(fusion['gate_bias_init'],'fusion.gate_bias_init',minimum=-5.0)
         if gate_bias>2.0:
             raise ValueError('fusion.gate_bias_init must be in [-5.0, 2.0]')
     if 'market_demean' in fusion:
         boolean(fusion['market_demean'],'fusion.market_demean')
-        if fusion['market_demean'] and fusion.get('market_interaction','none') not in ('backbone_state','backbone_state_demeaned'):
-            raise ValueError('fusion.market_demean requires backbone_state market_interaction')
+        if fusion['market_demean'] and fusion.get('market_interaction','none') not in ('backbone_state','backbone_state_demeaned','film_orth'):
+            raise ValueError('fusion.market_demean requires backbone_state or film_orth market_interaction')
+    if 'industry_demean' in fusion:
+        boolean(fusion['industry_demean'],'fusion.industry_demean')
     if 'gate_use_base_return' in fusion:
         boolean(fusion['gate_use_base_return'],'fusion.gate_use_base_return')
+    if 'industry_gate_use_base_return' in fusion and fusion['industry_gate_use_base_return'] is not None:
+        boolean(fusion['industry_gate_use_base_return'],'fusion.industry_gate_use_base_return')
+    if 'group_item_features' in fusion:
+        boolean(fusion['group_item_features'],'fusion.group_item_features')
+        if fusion['group_item_features'] and eff_item_dim!=ITEM_DIM:
+            raise ValueError('fusion.group_item_features requires panel.use_item_features=true')
+    if 'use_pead_context' in fusion:
+        boolean(fusion['use_pead_context'],'fusion.use_pead_context')
     channels=fusion['enabled_channels']
     if not isinstance(channels,list) or not channels or not all(isinstance(v,str) for v in channels) or len(set(channels))!=len(channels) or not set(channels)<={'company','industry','market'}:
         raise ValueError('fusion.enabled_channels must be nonempty, unique known channels')

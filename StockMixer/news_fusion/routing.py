@@ -203,7 +203,9 @@ def assert_panel_routes(directory,axis,manifest):
     allowed={row["source_id"]:row for row in routes}
     if metadata.get("accepted_routes")!=len(routes) or metadata.get("source_snapshot_manifest_sha256")!=review["source_input"]["snapshot_manifest_sha256"]:
         raise ValueError("Panel routing metadata differs from its review evidence.")
-    scoped=any(any(c['scope']!='US_EQUITY' for c in r.get('scope_claims',[])) for r in routes)
+    quality=manifest.get('market_quality')
+    news_routes_enabled=True if quality is None else bool((quality.get('policy') or {}).get('news_routes',True))
+    scoped=news_routes_enabled and any(any(c['scope']!='US_EQUITY' for c in r.get('scope_claims',[])) for r in routes)
     owners=[]
     if scoped:
         if manifest.get('market_layout')!='stock_date' or not manifest.get('historical_relations_verified'):
@@ -212,7 +214,6 @@ def assert_panel_routes(directory,axis,manifest):
         load_relations(directory,axis,'relations_manifest.json','relation_')
         owners,_,_=validate_master(axis,read_records(directory/'relation_security_master.jsonl'),[],[])
     articles=keyed(bindings)
-    quality=manifest.get('market_quality')
     if quality is not None:
         # 市场通道专项：新闻路由只能是已审核路由的子集；官方事件路由按固定规则生成并单独落盘。
         official=read_records(directory/'official_market_routes.jsonl')
@@ -220,7 +221,10 @@ def assert_panel_routes(directory,axis,manifest):
             raise ValueError('Panel official market routes differ from their recorded digest')
         if any(r.get('mapping_source')!='official_release_rule_v1' or r['source_id'] in allowed for r in official):
             raise ValueError('Official market routes must use the official rule and not collide with news routes')
-        allowed=dict(allowed,**{r['source_id']:r for r in official})
+        if not news_routes_enabled:
+            allowed={r['source_id']:r for r in official}
+        else:
+            allowed=dict(allowed,**{r['source_id']:r for r in official})
     permitted_by_source={}
     if scoped:
         from .relations import publication_day
@@ -231,6 +235,8 @@ def assert_panel_routes(directory,axis,manifest):
                 day=publication_day(articles[sid])
                 permitted_by_source[sid]={axis.stock_uids[i] for claim in claims for i,_ in
                                           market_owners(claim['scope'],owners,axis,day)}
+            elif route.get('mapping_source')=='official_release_rule_v1':
+                permitted_by_source[sid]=set(axis.stock_uids)
     from .io import CpuProgress
     prov_rows=read_records(directory/"provenance.jsonl", progress_label="reading routing provenance")
     progress=CpuProgress("verifying market routes", len(prov_rows), min_total=5000, min_interval=2.0)

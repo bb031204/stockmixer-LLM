@@ -93,6 +93,28 @@ class NegativeControlTest(unittest.TestCase):
                     build_control_panel(out, Path(tmp) / (kind + '_again'), kind)
             self.assertEqual(file_manifest(source), before)
 
+    def test_industry_channel_negative_controls_preserve_company(self):
+        c_feat, c_mask = synthetic(seed=1)
+        i_feat, i_mask = synthetic(seed=2)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'panel'
+            write_panel(source, c_feat, c_mask)
+            np.save(source / 'industry_news_daily.npy', i_feat)
+            np.save(source / 'industry_news_mask.npy', i_mask)
+            manifest = json.loads((source / 'manifest.json').read_text(encoding='utf-8'))
+            manifest['coverage']['industry'] = {'active_cells': int(i_mask.sum()), 'total_cells': int(i_mask.size)}
+            manifest['files'] = file_manifest(source)
+            write_json(source / 'manifest.json', manifest)
+            for kind in ('sentiment_permuted', 'stock_permuted', 'date_shifted'):
+                out, params = build_control_panel(source, Path(tmp) / ('ind_' + kind), kind, seed=9, shift_sessions=3, channel='industry')
+                self.assertEqual(params['channel'], 'industry')
+                # Company arrays must stay bit-for-bit identical!
+                self.assertTrue(np.array_equal(np.load(out / 'company_news_daily.npy'), c_feat))
+                self.assertTrue(np.array_equal(np.load(out / 'company_news_mask.npy'), c_mask))
+                # Industry arrays are perturbed according to kind.
+                new_i = np.load(out / 'industry_news_daily.npy')
+                self.assertFalse(np.array_equal(new_i, i_feat))
+
 
 if __name__ == '__main__':
     unittest.main()

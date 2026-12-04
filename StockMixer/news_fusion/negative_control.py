@@ -31,6 +31,7 @@ from .io import digest_file, file_manifest, new_artifact, now, write_json
 
 KINDS = ('sentiment_permuted', 'stock_permuted', 'date_shifted')
 CHANNEL = 'company'
+SUPPORTED_CHANNELS = ('company', 'industry')
 SENTIMENT = slice(0, 3)
 
 
@@ -89,9 +90,11 @@ def _counts(mask, splits):
     return {name: int(mask[:, splits == code].sum()) for code, name in enumerate(('train', 'valid', 'test'))}
 
 
-def build_control_panel(source, output, kind, seed=20261128, shift_sessions=31):
+def build_control_panel(source, output, kind, seed=20261128, shift_sessions=31, channel=CHANNEL):
     if kind not in KINDS:
         raise ValueError('Unknown negative control: ' + str(kind))
+    if channel not in SUPPORTED_CHANNELS:
+        raise ValueError('Unsupported negative control channel: ' + str(channel))
     source = Path(source).resolve()
     manifest = json.loads((source / 'manifest.json').read_text(encoding='utf-8'))
     if manifest.get('kind') != 'daily_news_panel':
@@ -101,15 +104,15 @@ def build_control_panel(source, output, kind, seed=20261128, shift_sessions=31):
     if manifest.get('transform', {}).get('components', manifest['feature_dim'] - 8) != 0:
         raise ValueError('Negative controls currently support the 8-dim panel (use_embedding=false) only')
     axis = json.loads((source / 'axis.json').read_text(encoding='utf-8'))
-    features = np.load(source / (CHANNEL + '_news_daily.npy'), allow_pickle=False)
-    mask = np.load(source / (CHANNEL + '_news_mask.npy'), allow_pickle=False)
+    features = np.load(source / (channel + '_news_daily.npy'), allow_pickle=False)
+    mask = np.load(source / (channel + '_news_mask.npy'), allow_pickle=False)
     if features.ndim != 3 or mask.shape != features.shape[:2]:
-        raise ValueError('Unexpected company panel layout')
+        raise ValueError(f'Unexpected {channel} panel layout')
     if np.any(features[mask == 0] != 0):
         raise ValueError('Source panel has non-zero features in missing cells')
     splits = split_of_decisions(features.shape[1], int(axis['train_end_idx']), int(axis['valid_end_idx']))
     rng = np.random.default_rng(seed)
-    params = {'kind': kind, 'channel': CHANNEL, 'seed': seed}
+    params = {'kind': kind, 'channel': channel, 'seed': seed}
     if kind == 'sentiment_permuted':
         new_features, new_mask = permute_sentiment(features, mask, splits, rng)
         params['within'] = 'split_by_decision_index'
@@ -132,14 +135,14 @@ def build_control_panel(source, output, kind, seed=20261128, shift_sessions=31):
         assert np.array_equal(new_features[..., 3:], features[..., 3:])
     with new_artifact(output) as directory:
         for path in source.iterdir():
-            if path.is_file() and path.name not in ('manifest.json', CHANNEL + '_news_daily.npy', CHANNEL + '_news_mask.npy'):
+            if path.is_file() and path.name not in ('manifest.json', channel + '_news_daily.npy', channel + '_news_mask.npy'):
                 _link_or_copy(path, directory / path.name)
-        np.save(directory / (CHANNEL + '_news_daily.npy'), new_features.astype(np.float32))
-        np.save(directory / (CHANNEL + '_news_mask.npy'), new_mask.astype(mask.dtype))
+        np.save(directory / (channel + '_news_daily.npy'), new_features.astype(np.float32))
+        np.save(directory / (channel + '_news_mask.npy'), new_mask.astype(mask.dtype))
         derived = dict(manifest)
         derived['created_at'] = now()
         derived['coverage'] = dict(manifest['coverage'])
-        derived['coverage'][CHANNEL] = {'active_cells': int(new_mask.sum()), 'total_cells': int(new_mask.size)}
+        derived['coverage'][channel] = {'active_cells': int(new_mask.sum()), 'total_cells': int(new_mask.size)}
         params.update(
             source_panel=str(source),
             source_manifest_sha256=digest_file(source / 'manifest.json'),

@@ -557,6 +557,345 @@ class FusionOptimizationTests(unittest.TestCase):
                 del panel
                 gc.collect()
 
+    def test_company_backbone_state_orth_removes_base_return_shrinkage_and_preserves_mean(self):
+        x, price = self._inputs(stocks=16)
+        base_model = self._backbone(stocks=16)
+        raw_model = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8, hidden_dim=8, dropout=0.0,
+            freeze_backbone=True, enabled_channels=("company",),
+            company_interaction="backbone_state", gate_bias_init=0.0,
+        )
+        orth_model = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8, hidden_dim=8, dropout=0.0,
+            freeze_backbone=True, enabled_channels=("company",),
+            company_interaction="backbone_state_orth", gate_bias_init=0.0,
+        )
+        self.assertEqual(set(raw_model.state_dict().keys()), set(orth_model.state_dict().keys()))
+        self.assertTrue(orth_model.branches["company"].orthogonalize_base_return)
+        self.assertFalse(orth_model.branches["market"].orthogonalize_base_return)
+
+        torch.manual_seed(31)
+        news = torch.rand(16, 8)
+        mask = torch.zeros(16, 1)
+        mask[:10] = 1.0
+        orth_model.eval()
+        with torch.inference_mode():
+            base_out = orth_model.stock_mixer(x)
+            # Zero-init starts bitwise equal to E0.
+            self.assertTrue(torch.equal(orth_model(x, price, company_news=news, company_mask=mask), base_out))
+            # Zero-news with NaN stays bitwise equal to E0.
+            nan_news = torch.full((16, 8), float("nan"))
+            self.assertTrue(torch.equal(orth_model(x, price, company_news=nan_news, company_mask=torch.zeros(16, 1)), base_out))
+
+        # Copy identical nonzero weights into raw_model and orth_model.
+        raw_model.load_state_dict(orth_model.state_dict())
+        with torch.no_grad():
+            for m in (raw_model, orth_model):
+                b = m.branches["company"]
+                b.head.bias.fill_(-0.002)
+                b.head.weight.fill_(0.05)
+                torch.manual_seed(37)
+                b.interaction.weight.copy_(torch.randn_like(b.interaction.weight) * 0.5)
+
+        orth_model.train()
+        pred, details = orth_model(x, price, company_news=news, company_mask=mask, return_details=True)
+        _, raw_details = raw_model(x, price, company_news=news, company_mask=mask, return_details=True)
+        act = mask[:, 0].bool()
+        d_orth = details["deltas"]["company"][act, 0]
+        d_raw = raw_details["deltas"]["company"][act, 0]
+        b_act = details["baseline_return"][act, 0]
+
+        # Exact zero cross-sectional covariance with base_return on active stocks.
+        cov = float(((d_orth - d_orth.mean()) * (b_act - b_act.mean())).mean().item())
+        self.assertLess(abs(cov), 1e-7)
+        # Event-mean calibration is preserved identically.
+        self.assertAlmostEqual(float(d_orth.mean().item()), float(d_raw.mean().item()), places=6)
+        # Inactive stocks stay strictly zero.
+        self.assertTrue(torch.equal(details["deltas"]["company"][~act], torch.zeros(6, 1)))
+        # Autograd flows cleanly without in-place errors.
+        loss = (pred ** 2).mean()
+        loss.backward()
+        self.assertIsNotNone(orth_model.branches["company"].interaction.weight.grad)
+        self.assertTrue(torch.isfinite(orth_model.branches["company"].interaction.weight.grad).all())
+
+        # backbone_state_cap caps negative slope at -0.15 while leaving non-shrinking outputs untouched.
+        cap_model = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8, hidden_dim=8, dropout=0.0,
+            freeze_backbone=True, enabled_channels=("company",),
+            company_interaction="backbone_state_cap", gate_bias_init=0.0,
+        )
+        self.assertAlmostEqual(cap_model.branches["company"].max_shrink_slope, 0.15, places=6)
+        cap_model.load_state_dict(raw_model.state_dict())
+        cap_model.eval()
+        with torch.inference_mode():
+            _, cap_details = cap_model(x, price, company_news=news, company_mask=mask, return_details=True)
+        d_cap = cap_details["deltas"]["company"][act, 0]
+        b_c = b_act - b_act.mean()
+        slope_cap = float(((d_cap - d_cap.mean()) * b_c).sum().item() / (b_c * b_c).sum().item())
+        self.assertGreaterEqual(slope_cap, -0.15 - 1e-5)
+        self.assertAlmostEqual(float(d_cap.mean().item()), float(d_raw.mean().item()), places=6)
+
+    def test_grouped_items_and_pead_context_shapes_and_invariance(self):
+        from news_fusion.fusion import GROUPED_ITEM_DIM, PEAD_CONTEXT_DIM
+        from news_fusion.validation import ITEM_DIM
+
+        x, price = self._inputs(stocks=12)
+        base_model = self._backbone(stocks=12)
+        model = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8 + ITEM_DIM, hidden_dim=8, dropout=0.0,
+            freeze_backbone=True, enabled_channels=("company",),
+            company_interaction="backbone_state", gate_bias_init=0.0,
+            item_dim=ITEM_DIM, group_item_features=True, use_pead_context=True,
+        )
+        branch = model.branches["company"]
+        self.assertEqual(branch.adapter_in_dim, 8 + GROUPED_ITEM_DIM + PEAD_CONTEXT_DIM)
+        self.assertEqual(branch.adapter[0].in_features, 17)
+        # Market branch does not get company-only PEAD context or item grouping.
+        self.assertEqual(model.branches["market"].adapter[0].in_features, 8 + ITEM_DIM)
+
+        # Verify 11 -> 5 exact economic item grouping (2.02, major_corp, disclosure, governance, exhibit).
+        sample = torch.zeros(2, 8 + ITEM_DIM, dtype=torch.float32)
+        sample[0, :3] = torch.tensor([0.6, 0.2, 0.2])
+        sample[0, 8 + 0] = 1.0   # 2.02 -> grp 0
+        sample[0, 8 + 2] = 0.8   # 1.01 -> grp 1
+        sample[0, 8 + 5] = 0.6   # 2.03 -> grp 1 (clamped to 1.0)
+        sample[0, 8 + 9] = 1.0   # 9.01 -> grp 4
+        sample[1, 8 + 3] = 0.4   # 7.01 -> grp 2
+        sample[1, 8 + 4] = 0.3   # 8.01 -> grp 2 (sum 0.7)
+        sample[1, 8 + 7] = 0.5   # 5.07 -> grp 3
+        normed = branch._normalize_inputs(sample)
+        self.assertEqual(normed.shape, (2, 8 + GROUPED_ITEM_DIM))
+        self.assertTrue(torch.allclose(normed[0, 8:], torch.tensor([1.0, 1.0, 0.0, 0.0, 1.0])))
+        self.assertTrue(torch.allclose(normed[1, 8:], torch.tensor([0.0, 0.0, 0.7, 0.5, 0.0])))
+
+        # Zero-init & zero-news NaN invariance hold bitwise.
+        model.eval()
+        with torch.inference_mode():
+            base_out = model.stock_mixer(x)
+            news = sample[0:1].expand(12, 8 + ITEM_DIM).clone()
+            self.assertTrue(torch.equal(model(x, price, company_news=news, company_mask=torch.ones(12, 1)), base_out))
+            nan_news = torch.full((12, 8 + ITEM_DIM), float("nan"))
+            self.assertTrue(torch.equal(model(x, price, company_news=nan_news, company_mask=torch.zeros(12, 1)), base_out))
+
+        with self.assertRaises(ValueError):
+            StockMixerWithNews(copy.deepcopy(base_model), news_dim=8, hidden_dim=8, item_dim=0, group_item_features=True)
+
+    def test_stage2_residual_boosting_freeze_channels_and_industry_interaction(self):
+        x, price = self._inputs(stocks=12)
+        base_model = self._backbone(stocks=12)
+        stage1 = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8, hidden_dim=8, dropout=0.1,
+            freeze_backbone=True, enabled_channels=("company",),
+            company_interaction="backbone_state", gate_bias_init=0.0,
+        )
+        with torch.no_grad():
+            stage1.branches["company"].head.bias.fill_(-0.001)
+            stage1.branches["company"].head.weight.fill_(0.05)
+            stage1.branches["company"].interaction.weight.fill_(0.05)
+
+        stage2 = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8, hidden_dim=8, dropout=0.1,
+            freeze_backbone=True, enabled_channels=("company", "industry"),
+            company_interaction="backbone_state", industry_interaction="backbone_state_orth",
+            gate_bias_init=0.0, freeze_channels=("company",),
+        )
+        stage2.branches["company"].load_state_dict(stage1.branches["company"].state_dict(), strict=True)
+        # Calling train() must keep stock_mixer AND frozen company branch in eval() with requires_grad=False.
+        stage2.train()
+        self.assertFalse(stage2.stock_mixer.training)
+        self.assertFalse(stage2.branches["company"].training)
+        self.assertTrue(stage2.branches["industry"].training)
+        self.assertFalse(any(p.requires_grad for p in stage2.branches["company"].parameters()))
+        self.assertTrue(any(p.requires_grad for p in stage2.branches["industry"].parameters()))
+        self.assertTrue(stage2.branches["industry"].orthogonalize_base_return)
+
+        c_news = torch.rand(12, 8)
+        c_mask = torch.ones(12, 1)
+        i_news = torch.rand(12, 8)
+        i_mask = torch.ones(12, 1)
+        stage1.eval()
+        stage2.eval()
+        with torch.inference_mode():
+            s1_out = stage1(x, price, company_news=c_news, company_mask=c_mask)
+            # Zero-initialized industry branch starts bitwise equal to Stage-1 c_state even with active industry_mask!
+            s2_init = stage2(x, price, company_news=c_news, company_mask=c_mask, industry_news=i_news, industry_mask=i_mask)
+            self.assertTrue(torch.equal(s1_out, s2_init))
+
+        # Verify backward updates ONLY industry branch, leaving frozen company weights bitwise untouched.
+        before_c = {k: v.clone() for k, v in stage2.branches["company"].state_dict().items()}
+        stage2.train()
+        pred = stage2(x, price, company_news=c_news, company_mask=c_mask, industry_news=i_news, industry_mask=i_mask)
+        opt = torch.optim.Adam([p for p in stage2.parameters() if p.requires_grad], lr=1e-2)
+        opt.zero_grad()
+        ((pred - price) ** 2).mean().backward()
+        opt.step()
+        for k, v in stage2.branches["company"].state_dict().items():
+            self.assertTrue(torch.equal(v, before_c[k]))
+        self.assertGreater(float(stage2.branches["industry"].head.weight.abs().sum().item()), 0.0)
+
+        # industry_demean removes cross-sectional mean shift across active industry stocks while keeping head trainable.
+        dm_model = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8, hidden_dim=8, dropout=0.0,
+            freeze_backbone=True, enabled_channels=("industry",),
+            industry_interaction="none", gate_bias_init=0.0, industry_demean=True,
+        )
+        self.assertTrue(dm_model.branches["industry"].demean_active)
+        self.assertTrue(dm_model.branches["industry"].head.weight.requires_grad)
+        with torch.no_grad():
+            dm_model.branches["industry"].head.bias.fill_(-0.005)
+            dm_model.branches["industry"].head.weight.fill_(0.2)
+        i_mask_sub = torch.zeros(12, 1)
+        i_mask_sub[:8] = 1.0
+        torch.manual_seed(71)
+        i_news_diff = torch.rand(12, 8)
+        dm_model.eval()
+        with torch.inference_mode():
+            _, dm_det = dm_model(x, price, industry_news=i_news_diff, industry_mask=i_mask_sub, return_details=True)
+        d_ind = dm_det["deltas"]["industry"][:8, 0]
+        self.assertLess(abs(float(d_ind.mean().item())), 1e-6)
+        self.assertGreater(float(d_ind.std().item()), 1e-4)
+        self.assertTrue(torch.equal(dm_det["deltas"]["industry"][8:], torch.zeros(4, 1)))
+
+    def test_stage3_market_film_orth_zero_init_orthogonality_and_frozen_ci(self):
+        from news_fusion.fusion import MarketFiLMBranch
+        x, price = self._inputs(stocks=16)
+        base_model = self._backbone(stocks=16)
+        stage2 = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8, hidden_dim=8, dropout=0.1,
+            freeze_backbone=True, enabled_channels=("company", "industry"),
+            company_interaction="backbone_state", industry_interaction="backbone_state_orth",
+            industry_demean=True, gate_bias_init=0.0, freeze_channels=("company",),
+        )
+        with torch.no_grad():
+            stage2.branches["company"].head.bias.fill_(-0.001)
+            stage2.branches["company"].head.weight.fill_(0.04)
+            stage2.branches["company"].interaction.weight.fill_(0.05)
+            stage2.branches["industry"].head.weight.fill_(0.03)
+            stage2.branches["industry"].interaction.weight.fill_(0.04)
+
+        stage3 = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8, hidden_dim=8, dropout=0.1,
+            freeze_backbone=True, enabled_channels=("company", "industry", "market"),
+            company_interaction="backbone_state", industry_interaction="backbone_state_orth",
+            industry_demean=True, market_interaction="film_orth",
+            gate_bias_init=0.0, freeze_channels=("company", "industry"),
+        )
+        self.assertIsInstance(stage3.branches["market"], MarketFiLMBranch)
+        self.assertTrue(stage3.market_demean)
+        stage3.branches["company"].load_state_dict(stage2.branches["company"].state_dict(), strict=True)
+        stage3.branches["industry"].load_state_dict(stage2.branches["industry"].state_dict(), strict=True)
+
+        stage3.train()
+        self.assertFalse(stage3.stock_mixer.training)
+        self.assertFalse(stage3.branches["company"].training)
+        self.assertFalse(stage3.branches["industry"].training)
+        self.assertTrue(stage3.branches["market"].training)
+        self.assertFalse(any(p.requires_grad for p in stage3.branches["company"].parameters()))
+        self.assertFalse(any(p.requires_grad for p in stage3.branches["industry"].parameters()))
+        self.assertTrue(any(p.requires_grad for p in stage3.branches["market"].parameters()))
+
+        torch.manual_seed(91)
+        c_news, c_mask = torch.rand(16, 8), torch.ones(16, 1)
+        i_news, i_mask = torch.rand(16, 8), torch.ones(16, 1)
+        m_news = torch.tensor([[0.6, 0.25, 0.15, 1.1, 1.0, 0.0, 0.0, 0.0]])
+        m_mask = torch.ones(1, 1)
+
+        stage2.eval(); stage3.eval()
+        with torch.inference_mode():
+            s2_out = stage2(x, price, company_news=c_news, company_mask=c_mask, industry_news=i_news, industry_mask=i_mask)
+            # Zero-init starts bitwise equal to Stage-2 even with active macro news!
+            s3_init = stage3(x, price, company_news=c_news, company_mask=c_mask,
+                             industry_news=i_news, industry_mask=i_mask, market_news=m_news, market_mask=m_mask)
+            self.assertTrue(torch.equal(s2_out, s3_init))
+            # Zero-mask with NaN macro news stays bitwise equal to Stage-2!
+            nan_m = torch.full((1, 8), float("nan"))
+            s3_inact = stage3(x, price, company_news=c_news, company_mask=c_mask,
+                              industry_news=i_news, industry_mask=i_mask, market_news=nan_m, market_mask=torch.zeros(1, 1))
+            self.assertTrue(torch.equal(s2_out, s3_inact))
+
+        # Verify Step-0 gradient flows into BOTH interaction and channel_gain while leaving frozen C/I untouched.
+        before_c = {k: v.clone() for k, v in stage3.branches["company"].state_dict().items()}
+        before_i = {k: v.clone() for k, v in stage3.branches["industry"].state_dict().items()}
+        stage3.train()
+        pred = stage3(x, price, company_news=c_news, company_mask=c_mask,
+                      industry_news=i_news, industry_mask=i_mask, market_news=m_news, market_mask=m_mask)
+        opt = torch.optim.Adam([p for p in stage3.parameters() if p.requires_grad], lr=1e-2)
+        opt.zero_grad()
+        ((pred - (price * 1.01)) ** 2).mean().backward()
+        self.assertGreater(float(stage3.branches["market"].interaction.weight.grad.abs().sum().item()), 0.0)
+        self.assertGreater(float(stage3.branches["market"].channel_gain.weight.grad.abs().sum().item()), 0.0)
+        opt.step()
+        for k, v in stage3.branches["company"].state_dict().items():
+            self.assertTrue(torch.equal(v, before_c[k]))
+        for k, v in stage3.branches["industry"].state_dict().items():
+            self.assertTrue(torch.equal(v, before_i[k]))
+
+        # After nonzero step: exact zero mean and exact orthogonality to frozen Stage-2 return!
+        stage3.eval()
+        with torch.inference_mode():
+            _, det = stage3(x, price, company_news=c_news, company_mask=c_mask,
+                            industry_news=i_news, industry_mask=i_mask,
+                            market_news=m_news, market_mask=m_mask, return_details=True)
+        dm = det["deltas"]["market"][:, 0]
+        ref_s2 = (det["baseline_return"] + det["deltas"]["company"] + det["deltas"]["industry"])[:, 0]
+        self.assertLess(abs(float(dm.mean().item())), 1e-6)
+        cov = float(((dm - dm.mean()) * (ref_s2 - ref_s2.mean())).mean().item())
+        self.assertLess(abs(cov), 1e-7)
+        self.assertGreater(float(dm.std().item()), 1e-6)
+
+    def test_price_blind_pure_news_industry_branch(self):
+        x, price = self._inputs(stocks=16)
+        base_model = self._backbone(stocks=16)
+        stage1 = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8, hidden_dim=8, dropout=0.1,
+            freeze_backbone=True, enabled_channels=("company",),
+            company_interaction="backbone_state", gate_bias_init=0.0, gate_use_base_return=True,
+        )
+        pure_s2 = StockMixerWithNews(
+            copy.deepcopy(base_model), news_dim=8, hidden_dim=8, dropout=0.1,
+            freeze_backbone=True, enabled_channels=("company", "industry"),
+            company_interaction="backbone_state", industry_interaction="none",
+            industry_demean=True, gate_bias_init=0.0, gate_use_base_return=True,
+            industry_gate_use_base_return=False, freeze_channels=("company",),
+        )
+        # Company branch stays 100% compatible with frozen Stage-1 c_state (gate in_features=9).
+        pure_s2.branches["company"].load_state_dict(stage1.branches["company"].state_dict(), strict=True)
+        self.assertEqual(pure_s2.branches["company"].gate.in_features, 9)
+        self.assertEqual(pure_s2.branches["industry"].gate.in_features, 8)
+        self.assertIsNone(pure_s2.branches["industry"].stock_state_dim)
+        # Exactly 90 trainable parameters in industry branch: adapter(8*8+8=72) + gate(8+1=9) + head(8+1=9) = 90.
+        trainable_ind = sum(p.numel() for p in pure_s2.branches["industry"].parameters() if p.requires_grad)
+        self.assertEqual(trainable_ind, 90)
+        self.assertEqual(sum(p.numel() for p in pure_s2.branches["company"].parameters() if p.requires_grad), 0)
+
+        # Put large nonzero weights into industry branch and verify 100% price-blindness & CONST_IND == 0!
+        with torch.no_grad():
+            pure_s2.branches["industry"].head.weight.fill_(0.2)
+            pure_s2.branches["industry"].head.bias.fill_(-0.01)
+            pure_s2.branches["industry"].gate.weight.fill_(0.3)
+        torch.manual_seed(101)
+        c_news, c_mask = torch.rand(16, 8), torch.ones(16, 1)
+        i_news = torch.rand(16, 8)
+        i_mask = torch.zeros(16, 1)
+        i_mask[:12] = 1.0
+        pure_s2.eval()
+        with torch.inference_mode():
+            _, d1 = pure_s2(x, price, company_news=c_news, company_mask=c_mask,
+                            industry_news=i_news, industry_mask=i_mask, return_details=True)
+            # Perturb stock_x drastically: industry delta MUST remain bitwise identical!
+            _, d2 = pure_s2(x * 1.7 + 0.1, price, company_news=c_news, company_mask=c_mask,
+                            industry_news=i_news, industry_mask=i_mask, return_details=True)
+            self.assertTrue(torch.equal(d1["deltas"]["industry"], d2["deltas"]["industry"]))
+            # Active mean == 0 and inactive == 0.
+            self.assertLess(abs(float(d1["deltas"]["industry"][:12, 0].mean().item())), 1e-6)
+            self.assertGreater(float(d1["deltas"]["industry"][:12, 0].std().item()), 1e-4)
+            self.assertTrue(torch.equal(d1["deltas"]["industry"][12:], torch.zeros(4, 1)))
+            # CONST_IND (identical industry_news across active stocks) MUST produce EXACT ZERO delta!
+            const_i = i_news[:12].mean(dim=0, keepdim=True).expand(16, 8).clone()
+            _, d_const = pure_s2(x, price, company_news=c_news, company_mask=c_mask,
+                                 industry_news=const_i, industry_mask=i_mask, return_details=True)
+            self.assertLess(float(d_const["deltas"]["industry"].abs().max().item()), 1e-7)
+
 
 if __name__ == "__main__":
     unittest.main()

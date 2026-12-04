@@ -384,10 +384,16 @@ def make_model(data, config, device, fusion=False):
             ("news_dim", "hidden_dim", "dropout", "freeze_backbone", "enabled_channels")},
             market_interaction=settings.get("market_interaction", "none"),
             company_interaction=settings.get("company_interaction", "none"),
+            industry_interaction=settings.get("industry_interaction", "none"),
             gate_bias_init=settings.get("gate_bias_init", -2.0),
             market_demean=settings.get("market_demean", False),
+            industry_demean=settings.get("industry_demean", False),
             gate_use_base_return=settings.get("gate_use_base_return", True),
-            item_dim=settings.get("item_dim", 0))
+            industry_gate_use_base_return=settings.get("industry_gate_use_base_return", None),
+            item_dim=settings.get("item_dim", 0),
+            group_item_features=settings.get("group_item_features", False),
+            use_pead_context=settings.get("use_pead_context", False),
+            freeze_channels=tuple(settings.get("freeze_channels", ())))
     return model.to(device)
 
 
@@ -509,6 +515,25 @@ def train(project, config, data_dir, output=None, epochs=None, smoke=False, base
             raise ValueError("A benchmark fusion run requires a non-smoke strict E0 checkpoint.")
         model.stock_mixer.load_state_dict(parent["model_state_dict"], strict=True)
         parent_hash = digest_file(baseline)
+        stage1_ref = config["fusion"].get("stage1_checkpoint")
+        if stage1_ref:
+            stage1_path = resolve(project, stage1_ref)
+            stage1 = load_run_checkpoint(stage1_path)
+            if stage1.get("mode") != "fusion" or stage1.get("dataset") != data.axis.dataset:
+                raise ValueError("stage1_checkpoint must be a completed fusion checkpoint for the same dataset.")
+            if stage1.get("stock_axis_hash") != data.axis.stock_hash or stage1.get("date_axis_hash") != data.axis.date_hash:
+                raise ValueError("stage1_checkpoint axis hash mismatch.")
+            if stage1.get("parent_baseline_sha256") != parent_hash:
+                raise ValueError("stage1_checkpoint was trained on a different E0 baseline checkpoint.")
+            s1_state = stage1["model_state_dict"]
+            for ch in config["fusion"].get("freeze_channels", ()):
+                prefix = f"branches.{ch}."
+                ch_state = {k[len(prefix):]: v for k, v in s1_state.items() if k.startswith(prefix)}
+                if not ch_state:
+                    raise ValueError(f"stage1_checkpoint missing frozen channel weights: {ch}")
+                model.branches[ch].load_state_dict(ch_state, strict=True)
+                model.branches[ch].requires_grad_(False)
+                model.branches[ch].eval()
         # This is an invariant, not a comparison of different checkpoints/train modes.
         x, price, _, _ = [tensor(a, device) for a in data.window(int(data.split.targets("train")[0]))]
         model.eval()
@@ -570,15 +595,17 @@ def train(project, config, data_dir, output=None, epochs=None, smoke=False, base
             train_losses=np.zeros(3,dtype=np.float64)
             optimizer_steps=0
             enabled_channels=tuple(config["fusion"]["enabled_channels"]) if fusion else ()
+            frozen_channels=set(config["fusion"].get("freeze_channels", ())) if fusion else set()
+            trainable_channels=tuple(c for c in enabled_channels if c not in frozen_channels) if fusion else ()
             train_bar=progress_iter(targets,total=len(targets),desc=f"Epoch {epoch:03d} Train")
             for batch_index,target in enumerate(train_bar,start=1):
-                active_step=(not fusion) or _batch_has_active_news(panel, data, target, enabled_channels)
+                active_step=(not fusion) or _batch_has_active_news(panel, data, target, trainable_channels)
                 if active_step:
                     optimizer.zero_grad(set_to_none=True)
                     if active_news_loss:
                         prediction, y, price, mask, extra = batch_forward(model, data, target, device, panel, details=True)
                         active_news = torch.zeros_like(mask, dtype=torch.bool)
-                        for channel in enabled_channels:
+                        for channel in trainable_channels:
                             active_news = active_news | (extra["masks"][channel] > 0)
                         loss, mse_loss, rank_loss, _ = _fusion_training_loss(prediction, y, price, mask, active_news, float(settings["alpha"]), ranking_loss=ranking_loss)
                     else:
