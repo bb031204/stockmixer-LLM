@@ -6,7 +6,7 @@ from torch import nn
 CHANNELS=("company","industry","market")
 MARKET_INTERACTIONS=("none","backbone_state","backbone_state_demeaned","film_orth")
 COMPANY_INTERACTIONS=("none","backbone_state","backbone_state_orth","backbone_state_cap")
-INDUSTRY_INTERACTIONS=("none","backbone_state","backbone_state_orth","backbone_state_cap")
+INDUSTRY_INTERACTIONS=("none","backbone_state","backbone_state_orth","backbone_state_cap","linear_demeaned")
 PEAD_CONTEXT_DIM=4
 GROUPED_ITEM_DIM=5
 # Indices into ITEM_CODES = ("2.02","5.02","1.01","7.01","8.01","2.03","2.01","5.07","5.03","9.01") + ("other",)
@@ -261,6 +261,34 @@ class MarketFiLMBranch(nn.Module):
             raw=raw-shift
         return torch.where(mask,raw,torch.zeros_like(base_return))
 
+
+class LinearDemeanedBranch(nn.Module):
+    """Ultra-parsimonious price-blind demeaned linear branch (zero stock_state, zero base_return).
+
+    Zero-initialized weights guarantee exact E0/Stage-1 identity at initialization and zero-news=zero-delta.
+    Zero-padded trailing feature slots receive exact zero gradients forever.
+    """
+    def __init__(self,news_dim):
+        super().__init__()
+        if isinstance(news_dim,bool) or not isinstance(news_dim,int) or news_dim<1:
+            raise ValueError("LinearDemeanedBranch requires a positive integer news_dim.")
+        self.news_dim=news_dim
+        self.stock_state_dim=None
+        self.gate_use_base_return=False
+        self.demean_active=True
+        self.head=nn.Linear(news_dim,1,bias=False)
+        nn.init.zeros_(self.head.weight)
+
+    def forward(self,features,mask,base_return,stock_state=None,context=None):
+        clean=torch.where(mask,features,torch.zeros_like(features))
+        mf=mask.to(dtype=clean.dtype)
+        raw=self.head(clean)*mf
+        cnt=mf.sum()
+        mean=raw.sum()/cnt.clamp_min(1.0)
+        do_dm=(cnt>1.5).to(dtype=clean.dtype)
+        return torch.where(mask,raw-do_dm*mean,torch.zeros_like(base_return))
+
+
 class StockMixerWithNews(nn.Module):
     def __init__(self,stock_mixer,news_dim=40,hidden_dim=32,dropout=0.0,
                  freeze_backbone=True,enabled_channels=CHANNELS,market_interaction="none",
@@ -294,7 +322,7 @@ class StockMixerWithNews(nn.Module):
         if company_interaction not in COMPANY_INTERACTIONS:
             raise ValueError("company_interaction must be none, backbone_state, backbone_state_orth, or backbone_state_cap.")
         if industry_interaction not in INDUSTRY_INTERACTIONS:
-            raise ValueError("industry_interaction must be none, backbone_state, backbone_state_orth, or backbone_state_cap.")
+            raise ValueError("industry_interaction must be none, backbone_state, backbone_state_orth, backbone_state_cap, or linear_demeaned.")
         market_uses_backbone=market_interaction in ("backbone_state","backbone_state_demeaned","film_orth")
         company_uses_backbone=company_interaction in ("backbone_state","backbone_state_orth","backbone_state_cap")
         industry_uses_backbone=industry_interaction in ("backbone_state","backbone_state_orth","backbone_state_cap")
@@ -322,7 +350,7 @@ class StockMixerWithNews(nn.Module):
         self._uses_backbone_state=uses_backbone
         self.gate_bias_init=float(gate_bias_init)
         self.market_demean=bool(market_demean or market_interaction in ("backbone_state_demeaned","film_orth"))
-        self.industry_demean=bool(industry_demean)
+        self.industry_demean=bool(industry_demean or industry_interaction=="linear_demeaned")
         self.gate_use_base_return=gate_use_base_return
         self.industry_gate_use_base_return=gate_use_base_return if industry_gate_use_base_return is None else bool(industry_gate_use_base_return)
         state_dim=None
@@ -333,7 +361,8 @@ class StockMixerWithNews(nn.Module):
             stock_mixer.time_fc.register_forward_pre_hook(self._capture_state)
         self.branches=nn.ModuleDict({k:(MarketFiLMBranch(news_dim,hidden_dim,dropout,state_dim,
             gate_bias_init=self.gate_bias_init,item_dim=self.item_dim)
-            if (k=="market" and market_interaction=="film_orth") else NewsBranch(news_dim,hidden_dim,dropout,
+            if (k=="market" and market_interaction=="film_orth") else LinearDemeanedBranch(news_dim)
+            if (k=="industry" and industry_interaction=="linear_demeaned") else NewsBranch(news_dim,hidden_dim,dropout,
             state_dim if ((k=="market" and market_uses_backbone) or (k=="company" and company_uses_backbone) or (k=="industry" and industry_uses_backbone)) else None,
             gate_bias_init=self.gate_bias_init,
             cross_sectional_only=(self.market_demean and k=="market"),

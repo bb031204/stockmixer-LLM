@@ -111,8 +111,8 @@ def validate_config(config):
         raise ValueError("fusion.market_interaction must be none, backbone_state, backbone_state_demeaned, or film_orth.")
     if fusion.get("company_interaction","none") not in ("none","backbone_state","backbone_state_orth","backbone_state_cap"):
         raise ValueError("fusion.company_interaction must be none, backbone_state, backbone_state_orth, or backbone_state_cap.")
-    if fusion.get("industry_interaction","none") not in ("none","backbone_state","backbone_state_orth","backbone_state_cap"):
-        raise ValueError("fusion.industry_interaction must be none, backbone_state, backbone_state_orth, or backbone_state_cap.")
+    if fusion.get("industry_interaction","none") not in ("none","backbone_state","backbone_state_orth","backbone_state_cap","linear_demeaned"):
+        raise ValueError("fusion.industry_interaction must be none, backbone_state, backbone_state_orth, backbone_state_cap, or linear_demeaned.")
     if "freeze_channels" in fusion:
         fc=fusion["freeze_channels"]
         if not isinstance(fc,list) or not all(isinstance(v,str) for v in fc) or len(set(fc))!=len(fc) or not set(fc)<=set(channels):
